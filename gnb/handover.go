@@ -649,6 +649,9 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		if t, derr := hex.DecodeString(complete.UlDcTeid); derr == nil && len(t) == 4 {
 			ranUe.SetUlTeid(t)
 		}
+		// No longer the master: the UE's N1 lives on the N3IWF; when the
+		// secondary is released the UE closes this connection (lifecycle EOF).
+		ranUe.handedOver = true
 		g.XnLog.Infof("Role swap complete: the N3IWF is the master for UE %s; this gNB stays the secondary "+
 			"(UL DC TEID %s)", hoCtx.Imsi, complete.UlDcTeid)
 		return &complete, nil
