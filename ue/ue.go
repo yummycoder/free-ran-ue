@@ -764,12 +764,19 @@ func (u *Ue) waitForRanMessage(ctx context.Context, wg *sync.WaitGroup) {
 			case strings.HasPrefix(msg, constant.UE_HANDOVER_COMMAND):
 				payload := strings.TrimSpace(msg[len(constant.UE_HANDOVER_COMMAND):])
 				go u.performHandover([]byte(payload))
-			case msg == constant.UE_SECONDARY_RELEASE:
+			case strings.HasPrefix(msg, constant.UE_SECONDARY_RELEASE):
 				go u.releaseSecondary()
-			case msg == constant.UE_SWAP_COMPLETE:
-				go u.finishSwapToN3iwf(true, "swap complete")
-			case msg == constant.UE_SWAP_FAILED:
-				go u.finishSwapToN3iwf(false, "swap failed")
+			case strings.HasPrefix(msg, constant.UE_SECONDARY_CLOSED):
+				go u.closeSecondaryAfterGrace()
+			case strings.HasPrefix(msg, constant.UE_SECONDARY_RESTORE):
+				go u.restoreSecondary()
+			case strings.HasPrefix(msg, constant.UE_SWAP_COMPLETE):
+				// The verdict may share a read with following bytes (e.g. a
+				// DL NAS PDU); match it by prefix.
+				keep := strings.HasPrefix(msg, constant.UE_SWAP_COMPLETE+constant.UE_SWAP_KEEP_SUFFIX)
+				go u.finishSwapToN3iwf(true, keep, "swap complete")
+			case strings.HasPrefix(msg, constant.UE_SWAP_FAILED):
+				go u.finishSwapToN3iwf(false, false, "swap failed")
 			default:
 				u.RanLog.Warnf("Received unknown message from RAN: %+v", buffer[:n])
 			}
@@ -1323,16 +1330,20 @@ func (u *Ue) performSwapToN3iwf(cpIp string, cpPort int, keepSecondary bool) {
 	u.rwLock.Lock()
 	p := &pendingN3iwfSwap{oldCp: u.ranControlPlaneConn, oldDp: u.ranDataPlaneConn, relay: newCp,
 		keepSecondary: keepSecondary, start: start}
+	// The N3IWF's worst case to a verdict is ~22 s (path switch 10 s, UL TEID
+	// 2 s, two release attempts 5 s each); the timer only covers a lost N3IWF.
+	p.timer = time.AfterFunc(30*time.Second, func() {
+		u.finishSwapToN3iwf(false, false, "timeout waiting for the swap verdict")
+	})
 	u.swapPending = p
 	u.ranControlPlaneConn = newCp // N1 reads now come from the relay (verdict, later commands)
 	u.rwLock.Unlock()
-	p.timer = time.AfterFunc(15*time.Second, func() { u.finishSwapToN3iwf(false, "timeout waiting for the swap verdict") })
 	u.RanLog.Infof("Swap to N3IWF: N1 relay %s:%d attached in %v; old master kept until the verdict",
 		cpIp, cpPort, time.Since(start))
 }
 
 // finishSwapToN3iwf applies the N3IWF's verdict on a pending swap.
-func (u *Ue) finishSwapToN3iwf(ok bool, why string) {
+func (u *Ue) finishSwapToN3iwf(ok, keepOverride bool, why string) {
 	u.rwLock.Lock()
 	p := u.swapPending
 	u.swapPending = nil
@@ -1352,6 +1363,10 @@ func (u *Ue) finishSwapToN3iwf(ok bool, why string) {
 		return
 	}
 	u.masterIsN3iwf = true
+	if keepOverride && !p.keepSecondary {
+		u.RanLog.Warnln("Swap to N3IWF: the old master could not be released at the core; keeping it as the secondary")
+		p.keepSecondary = true
+	}
 	if p.keepSecondary {
 		u.secondaryCp, u.secondaryDp = p.oldCp, p.oldDp // ranDataPlaneConn stays the gNB leg
 	} else {
@@ -1399,19 +1414,34 @@ func (u *Ue) closeSecondary() {
 	}
 }
 
-// releaseSecondary handles "secondary release" from the N3IWF master: the
-// retained gNB secondary was removed at the core; move the uplink to the
-// N3IWF leg and close the gNB connections.
+// releaseSecondary handles "secondary release" from the N3IWF master: move
+// the uplink to the N3IWF leg and confirm with "secondary moved". The gNB
+// connections stay open (DL may still arrive on them) until the N3IWF reports
+// "secondary closed" (released at the core) or "secondary restore" (release
+// failed: the uplink moves back, the gNB stays the secondary).
 func (u *Ue) releaseSecondary() {
 	u.rwLock.RLock()
 	has := u.secondaryCp != nil || u.secondaryDp != nil
+	cp := u.ranControlPlaneConn
 	u.rwLock.RUnlock()
 	if !has {
 		u.RanLog.Warnln("Secondary release without a retained secondary")
 		return
 	}
 	u.runRoleHook("n3iwf")
-	time.Sleep(swapDpGrace())
+	if _, err := cp.Write([]byte(constant.UE_SECONDARY_MOVED)); err != nil {
+		u.RanLog.Errorf("Secondary release: confirm to the N3IWF: %v", err)
+	}
+	u.RanLog.Infoln("Secondary release: uplink moved to the N3IWF leg; waiting for the core release")
+}
+
+func (u *Ue) closeSecondaryAfterGrace() {
+	time.Sleep(swapDpGrace() / 2)
 	u.closeSecondary()
 	u.RanLog.Infoln("Secondary released: the N3IWF is the only leg")
+}
+
+func (u *Ue) restoreSecondary() {
+	u.runRoleHook("gnb")
+	u.RanLog.Warnln("Secondary release failed at the core: uplink back on the gNB secondary")
 }
