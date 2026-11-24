@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,6 +76,19 @@ type Ue struct {
 	// retransmit the lost packets. It is NOT buffered/replayed.
 	handoverInProgress bool
 	handoverMtx        sync.Mutex
+
+	// MN role swap with an N3IWF (see performHandover):
+	// masterIsN3iwf: the UE's N1 runs over the relay TCP connection to the
+	// N3IWF (inside the signalling IPsec SA) and its MN leg is the N3IWF
+	// leg; ranDataPlaneConn is nil unless a gNB secondary is retained.
+	// secondaryCp/secondaryDp: the old gNB master's connections, kept while it
+	// serves as the secondary (swap without release).
+	masterIsN3iwf bool
+	secondaryCp   net.Conn
+	secondaryDp   net.Conn
+	// swapPending holds the old master's connections between "handover ready"
+	// from the N3IWF and its "swap complete"/"swap failed" verdict.
+	swapPending *pendingN3iwfSwap
 
 	ranControlPlaneIp string
 	ranDataPlaneIp    string
@@ -273,9 +288,12 @@ func (u *Ue) Stop() {
 		u.UeLog.Errorf("Error cleaning up tunnel device: %v", err)
 	}
 
-	if err := u.ranDataPlaneConn.Close(); err != nil {
-		u.UeLog.Errorf("Error closing RAN connection: %v", err)
+	if u.ranDataPlaneConn != nil {
+		if err := u.ranDataPlaneConn.Close(); err != nil {
+			u.UeLog.Errorf("Error closing RAN connection: %v", err)
+		}
 	}
+	u.closeSecondary()
 
 	if u.isNrdcEnabled() {
 		if err := u.dcRanDataPlaneConn.Close(); err != nil {
@@ -746,6 +764,19 @@ func (u *Ue) waitForRanMessage(ctx context.Context, wg *sync.WaitGroup) {
 			case strings.HasPrefix(msg, constant.UE_HANDOVER_COMMAND):
 				payload := strings.TrimSpace(msg[len(constant.UE_HANDOVER_COMMAND):])
 				go u.performHandover([]byte(payload))
+			case strings.HasPrefix(msg, constant.UE_SECONDARY_RELEASE):
+				go u.releaseSecondary()
+			case strings.HasPrefix(msg, constant.UE_SECONDARY_CLOSED):
+				go u.closeSecondaryAfterGrace()
+			case strings.HasPrefix(msg, constant.UE_SECONDARY_RESTORE):
+				go u.restoreSecondary()
+			case strings.HasPrefix(msg, constant.UE_SWAP_COMPLETE):
+				// The verdict may share a read with following bytes (e.g. a
+				// DL NAS PDU); match it by prefix.
+				keep := strings.HasPrefix(msg, constant.UE_SWAP_COMPLETE+constant.UE_SWAP_KEEP_SUFFIX)
+				go u.finishSwapToN3iwf(true, keep, "swap complete")
+			case strings.HasPrefix(msg, constant.UE_SWAP_FAILED):
+				go u.finishSwapToN3iwf(false, false, "swap failed")
 			default:
 				u.RanLog.Warnf("Received unknown message from RAN: %+v", buffer[:n])
 			}
@@ -796,10 +827,12 @@ func (u *Ue) setupTunnelDevice() error {
 
 	// go routing for read data from RAN
 	u.readFromRan = make(chan []byte, 2)
-	go func() {
+	go func(conn net.Conn) {
 		buffer := make([]byte, 4096)
 		for {
-			n, err := u.ranDataPlaneConn.Read(buffer)
+			// Read the connection this reader was started for: a role swap
+			// may clear or replace u.ranDataPlaneConn while it is open.
+			n, err := conn.Read(buffer)
 			if err != nil {
 				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
 					u.TunLog.Debugln("RAN data plane connection closed")
@@ -813,7 +846,7 @@ func (u *Ue) setupTunnelDevice() error {
 			copy(tmp, buffer[:n])
 			u.readFromRan <- tmp
 		}
-	}()
+	}(u.ranDataPlaneConn)
 	u.TunLog.Debugln("Read from RAN started")
 
 	if u.isNrdcEnabled() {
@@ -875,6 +908,9 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 					continue // master bearer interrupted; drop, keep the writer alive
 				}
 				conn := u.ranDataPlaneConn
+				if conn == nil {
+					continue // N3IWF master: the MN leg is the IPsec tunnel, not ueTun0
+				}
 				n, err := conn.Write(buffer)
 				if err != nil {
 					if errors.Is(err, net.ErrClosed) {
@@ -905,6 +941,9 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 						continue // master bearer interrupted; drop, keep the writer alive
 					}
 					conn := u.ranDataPlaneConn
+					if conn == nil {
+						continue // N3IWF master: no gNB data plane
+					}
 					n, err := conn.Write(buffer)
 					if err != nil {
 						if errors.Is(err, net.ErrClosed) {
@@ -1058,17 +1097,23 @@ func (u *Ue) isHandoverInProgress() bool {
 
 func (u *Ue) performHandover(payload []byte) {
 	var target struct {
-		CpIp   string `json:"cpIp"`
-		CpPort int    `json:"cpPort"`
-		DpIp   string `json:"dpIp"`
-		DpPort int    `json:"dpPort"`
+		CpIp          string `json:"cpIp"`
+		CpPort        int    `json:"cpPort"`
+		DpIp          string `json:"dpIp"`
+		DpPort        int    `json:"dpPort"`
+		N3iwf         bool   `json:"n3iwf"`
+		KeepSecondary bool   `json:"keepSecondary"`
 	}
 	if err := json.Unmarshal(payload, &target); err != nil {
 		u.RanLog.Errorf("Error unmarshal handover command: %+v", err)
 		return
 	}
-	u.RanLog.Infof("Handover command: re-anchoring to CP %s:%d, DP %s:%d",
-		target.CpIp, target.CpPort, target.DpIp, target.DpPort)
+	u.RanLog.Infof("Handover command: re-anchoring to CP %s:%d, DP %s:%d (N3IWF master: %v, keep secondary: %v)",
+		target.CpIp, target.CpPort, target.DpIp, target.DpPort, target.N3iwf, target.KeepSecondary)
+	if target.N3iwf {
+		u.performSwapToN3iwf(target.CpIp, target.CpPort, target.KeepSecondary)
+		return
+	}
 
 	// Plain Xn handover (break-before-make): mark handover BEFORE touching the
 	// socket so the uplink writer drops master-bound packets instead of
@@ -1088,11 +1133,14 @@ func (u *Ue) performHandover(payload []byte) {
 	}()
 	u.rwLock.Lock()
 	oldDp := u.ranDataPlaneConn
+	fromN3iwf := u.masterIsN3iwf
 	u.rwLock.Unlock()
-	if err := oldDp.Close(); err != nil {
-		u.RanLog.Warnf("Error detaching old data plane: %+v", err)
+	if oldDp != nil {
+		if err := oldDp.Close(); err != nil {
+			u.RanLog.Warnf("Error detaching old data plane: %+v", err)
+		}
+		u.RanLog.Infoln("Detached from source data plane (Xn handover, break-before-make)")
 	}
-	u.RanLog.Infoln("Detached from source data plane (Xn handover, break-before-make)")
 
 	newDp, err := util.UdpDialWithOptionalLocalAddress(target.DpIp, target.DpPort, u.localDataPlaneIp)
 	if err != nil {
@@ -1166,7 +1214,12 @@ func (u *Ue) performHandover(payload []byte) {
 	oldCp := u.ranControlPlaneConn
 	u.ranControlPlaneConn = newCp
 	u.ranDataPlaneConn = newDp
+	u.masterIsN3iwf = false
 	u.rwLock.Unlock()
+	if fromN3iwf {
+		// Role swap back from the N3IWF: the MN leg is ueTun0 again.
+		u.runRoleHook("gnb")
+	}
 
 	// New socket installed and target address wired (ready barrier passed):
 	// resume uplink. The writer now sends through newDp.
@@ -1202,4 +1255,198 @@ func (u *Ue) isNrdcEnabled() bool {
 	defer u.rwLock.RUnlock()
 
 	return u.nrdc.enable
+}
+
+// runRoleHook runs $UE_ROLE_HOOK <gnb|n3iwf> (a testbed script) so that the
+// UE's uplink policy routing follows the master leg: "gnb" = the MN traffic
+// leaves through ueTun0, "n3iwf" = through the N3IWF tunnel. No-op if unset.
+func (u *Ue) runRoleHook(master string) {
+	hook := os.Getenv("UE_ROLE_HOOK")
+	if hook == "" {
+		return
+	}
+	start := time.Now()
+	out, err := exec.Command(hook, master).CombinedOutput()
+	if err != nil {
+		u.UeLog.Errorf("Role hook %s %s failed: %v: %s", hook, master, err, strings.TrimSpace(string(out)))
+		return
+	}
+	u.UeLog.Infof("Role hook %s %s done in %v: %s", hook, master, time.Since(start), strings.TrimSpace(string(out)))
+}
+
+// swapDpGrace is how long a released gNB leg's data plane keeps delivering
+// DL after the uplink moved to the N3IWF (in-flight packets of that leg, and
+// for "secondary release" the DC release that follows the notice).
+// UE_SWAP_DP_GRACE_MS overrides the default 1000 ms.
+func swapDpGrace() time.Duration {
+	if v, err := strconv.Atoi(os.Getenv("UE_SWAP_DP_GRACE_MS")); err == nil && v >= 0 {
+		return time.Duration(v) * time.Millisecond
+	}
+	return time.Second
+}
+
+type pendingN3iwfSwap struct {
+	oldCp, oldDp, relay net.Conn
+	keepSecondary       bool
+	start               time.Time
+	timer               *time.Timer
+}
+
+// performSwapToN3iwf moves the UE's N1 to the N3IWF (MN role swap), in two
+// phases. The N3IWF user-plane leg already exists (n3iwue's IPsec + GRE), so
+// only the control plane moves:
+//  1. dial the relay through the signalling SA, attach, wait for "handover
+//     ready", and read N1 from the relay from now on. The old master's CP/DP
+//     stay open and the uplink keeps using the old master meanwhile (its UL
+//     TEID stays valid at the UPF throughout the path switch and release).
+//  2. on "swap complete" (path switched, old master released or kept) move
+//     the uplink to the N3IWF leg (or keep the old master as the secondary);
+//     on "swap failed" or a 15 s timeout revert the N1 to the old master.
+func (u *Ue) performSwapToN3iwf(cpIp string, cpPort int, keepSecondary bool) {
+	start := time.Now()
+	newCp, err := util.TcpDialWithOptionalLocalAddress(cpIp, cpPort, "")
+	if err != nil {
+		u.RanLog.Errorf("Swap to N3IWF aborted: dial N3IWF N1 relay %s:%d: %+v", cpIp, cpPort, err)
+		return
+	}
+	if _, err := newCp.Write([]byte(constant.UE_HANDOVER_ATTACH + " " + constant.UE_IMSI_PREFIX + u.supi)); err != nil {
+		u.RanLog.Errorf("Swap to N3IWF aborted: send attach: %+v", err)
+		_ = newCp.Close()
+		return
+	}
+	if err := newCp.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		_ = newCp.Close()
+		return
+	}
+	ready := make([]byte, 64)
+	n, err := newCp.Read(ready)
+	if err != nil || string(ready[:n]) != constant.UE_HANDOVER_READY {
+		u.RanLog.Errorf("Swap to N3IWF aborted: no ready confirmation (n=%d, err=%v)", n, err)
+		_ = newCp.Close()
+		return
+	}
+	_ = newCp.SetReadDeadline(time.Time{})
+
+	u.rwLock.Lock()
+	p := &pendingN3iwfSwap{oldCp: u.ranControlPlaneConn, oldDp: u.ranDataPlaneConn, relay: newCp,
+		keepSecondary: keepSecondary, start: start}
+	// The N3IWF's worst case to a verdict is ~22 s (path switch 10 s, UL TEID
+	// 2 s, two release attempts 5 s each); the timer only covers a lost N3IWF.
+	p.timer = time.AfterFunc(30*time.Second, func() {
+		u.finishSwapToN3iwf(false, false, "timeout waiting for the swap verdict")
+	})
+	u.swapPending = p
+	u.ranControlPlaneConn = newCp // N1 reads now come from the relay (verdict, later commands)
+	u.rwLock.Unlock()
+	// Wake the N1 read loop, which may sit in a read on the old master (1 s
+	// deadline), so that it serves the relay (and the verdict) right away.
+	if p.oldCp != nil {
+		_ = p.oldCp.SetReadDeadline(time.Now())
+	}
+	u.RanLog.Infof("Swap to N3IWF: N1 relay %s:%d attached in %v; old master kept until the verdict",
+		cpIp, cpPort, time.Since(start))
+}
+
+// finishSwapToN3iwf applies the N3IWF's verdict on a pending swap.
+func (u *Ue) finishSwapToN3iwf(ok, keepOverride bool, why string) {
+	u.rwLock.Lock()
+	p := u.swapPending
+	u.swapPending = nil
+	if p == nil {
+		u.rwLock.Unlock()
+		if ok {
+			u.RanLog.Warnf("Swap to N3IWF: %s without a pending swap", why)
+		}
+		return
+	}
+	p.timer.Stop()
+	if !ok {
+		u.ranControlPlaneConn = p.oldCp
+		u.rwLock.Unlock()
+		_ = p.relay.Close()
+		u.RanLog.Errorf("Swap to N3IWF reverted (%s): N1 back on the old master", why)
+		return
+	}
+	u.masterIsN3iwf = true
+	if keepOverride && !p.keepSecondary {
+		u.RanLog.Warnln("Swap to N3IWF: the old master could not be released at the core; keeping it as the secondary")
+		p.keepSecondary = true
+	}
+	if p.keepSecondary {
+		u.secondaryCp, u.secondaryDp = p.oldCp, p.oldDp // ranDataPlaneConn stays the gNB leg
+	} else {
+		u.ranDataPlaneConn = nil
+	}
+	u.rwLock.Unlock()
+
+	if p.keepSecondary {
+		u.RanLog.Infof("Swap to N3IWF complete in %v: the N3IWF is the master, the old gNB stays the secondary",
+			time.Since(p.start))
+		return
+	}
+	u.runRoleHook("n3iwf")
+	if p.oldCp != nil {
+		if err := p.oldCp.Close(); err != nil {
+			u.RanLog.Warnf("Error close old control plane: %+v", err)
+		}
+	}
+	if p.oldDp != nil {
+		grace := swapDpGrace()
+		time.AfterFunc(grace, func() {
+			if err := p.oldDp.Close(); err != nil {
+				u.RanLog.Warnf("Error close old data plane: %+v", err)
+			}
+			u.RanLog.Infof("Swap to N3IWF: old master data plane closed after %v grace", grace)
+		})
+	}
+	u.RanLog.Infof("Swap to N3IWF complete in %v: the N3IWF is the master, the old gNB is released", time.Since(p.start))
+}
+
+// closeSecondary closes a retained gNB secondary's connections.
+func (u *Ue) closeSecondary() {
+	u.rwLock.Lock()
+	cp, dp := u.secondaryCp, u.secondaryDp
+	u.secondaryCp, u.secondaryDp = nil, nil
+	if dp != nil && u.ranDataPlaneConn == dp {
+		u.ranDataPlaneConn = nil
+	}
+	u.rwLock.Unlock()
+	if cp != nil {
+		_ = cp.Close()
+	}
+	if dp != nil {
+		_ = dp.Close()
+	}
+}
+
+// releaseSecondary handles "secondary release" from the N3IWF master: move
+// the uplink to the N3IWF leg and confirm with "secondary moved". The gNB
+// connections stay open (DL may still arrive on them) until the N3IWF reports
+// "secondary closed" (released at the core) or "secondary restore" (release
+// failed: the uplink moves back, the gNB stays the secondary).
+func (u *Ue) releaseSecondary() {
+	u.rwLock.RLock()
+	has := u.secondaryCp != nil || u.secondaryDp != nil
+	cp := u.ranControlPlaneConn
+	u.rwLock.RUnlock()
+	if !has {
+		u.RanLog.Warnln("Secondary release without a retained secondary")
+		return
+	}
+	u.runRoleHook("n3iwf")
+	if _, err := cp.Write([]byte(constant.UE_SECONDARY_MOVED)); err != nil {
+		u.RanLog.Errorf("Secondary release: confirm to the N3IWF: %v", err)
+	}
+	u.RanLog.Infoln("Secondary release: uplink moved to the N3IWF leg; waiting for the core release")
+}
+
+func (u *Ue) closeSecondaryAfterGrace() {
+	time.Sleep(swapDpGrace() / 2)
+	u.closeSecondary()
+	u.RanLog.Infoln("Secondary released: the N3IWF is the only leg")
+}
+
+func (u *Ue) restoreSecondary() {
+	u.runRoleHook("gnb")
+	u.RanLog.Warnln("Secondary release failed at the core: uplink back on the gNB secondary")
 }

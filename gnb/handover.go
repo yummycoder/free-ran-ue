@@ -48,6 +48,10 @@ type XnHandoverContext struct {
 	// ReleaseSecondary requests the deferred flow with post-switch collapse of
 	// the DC leg onto the target (see completePendingHandover).
 	ReleaseSecondary bool `json:"releaseSecondary,omitempty"`
+	// SourceN3iwf marks a role swap back from an N3IWF master: the source (the
+	// N3IWF) stays as the secondary. SecondaryDlTeid/SecondaryN3Ip are its leg,
+	// which the target re-adds as the NR-DC leg after the path switch.
+	SourceN3iwf bool `json:"sourceN3iwf,omitempty"`
 }
 
 // XnHandoverAckMsg is the target's answer: where the UE should re-anchor.
@@ -65,6 +69,10 @@ type XnHandoverAckMsg struct {
 	// re-anchors. The source must push UE_HANDOVER_COMMAND and then wait
 	// for an XnTypeHandoverComplete frame on the same Xn connection.
 	Deferred bool `json:"deferred,omitempty"`
+	// TargetN3iwf marks an N3IWF target (MN role swap to the N3IWF): the UE
+	// re-anchors its N1 to TargetCpIp:TargetCpPort through its signalling
+	// IPsec SA and keeps its existing N3IWF user-plane leg (no new DP).
+	TargetN3iwf bool `json:"targetN3iwf,omitempty"`
 }
 
 // ueHandoverTarget is the payload of UE_HANDOVER_COMMAND pushed to the UE
@@ -74,6 +82,11 @@ type ueHandoverTarget struct {
 	CpPort int    `json:"cpPort"`
 	DpIp   string `json:"dpIp"`
 	DpPort int    `json:"dpPort"`
+	// N3iwf: the new master is the N3IWF (see XnHandoverAckMsg.TargetN3iwf).
+	N3iwf bool `json:"n3iwf,omitempty"`
+	// KeepSecondary: the old master stays as the secondary; the UE keeps its
+	// old CP/DP connections until a "secondary release".
+	KeepSecondary bool `json:"keepSecondary,omitempty"`
 }
 
 // pendingHandoverEntry is stored on the target between the Xn handover
@@ -524,15 +537,24 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 	// then wait on the same Xn connection for the target's completion notice
 	// (the target sends its PathSwitchRequest only after the UE attaches).
 	targetJson, err := json.Marshal(ueHandoverTarget{
-		CpIp:   ack.TargetCpIp,
-		CpPort: ack.TargetCpPort,
-		DpIp:   ack.TargetDpIp,
-		DpPort: ack.TargetDpPort,
+		CpIp:          ack.TargetCpIp,
+		CpPort:        ack.TargetCpPort,
+		DpIp:          ack.TargetDpIp,
+		DpPort:        ack.TargetDpPort,
+		N3iwf:         ack.TargetN3iwf,
+		KeepSecondary: ack.TargetN3iwf && !releaseSecondary,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal ue handover target: %v", err)
 	}
-	fwdConn, fwdErr := util.TcpDialWithOptionalLocalAddress(targetXnIp, targetXnPort, "")
+	// No Xn data forwarding toward an N3IWF target: the N3IWF's DL already
+	// reaches the UE over its IPsec leg, and the old master keeps serving
+	// its own DL (DC leg) until the release.
+	var fwdConn net.Conn
+	fwdErr := fmt.Errorf("no data forwarding toward an N3IWF target")
+	if !ack.TargetN3iwf {
+		fwdConn, fwdErr = util.TcpDialWithOptionalLocalAddress(targetXnIp, targetXnPort, "")
+	}
 	if fwdErr != nil {
 		g.XnLog.Warnf("Could not open forwarding conn (continuing without): %v", fwdErr)
 	} else {
@@ -553,7 +575,8 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		}
 	}
 
-	ranUe.handedOver = true
+	keepSecondary := ack.TargetN3iwf && !releaseSecondary
+	ranUe.handedOver = !keepSecondary
 	if _, err := ranUe.GetN1Conn().Write(append([]byte(constant.UE_HANDOVER_COMMAND+" "), targetJson...)); err != nil {
 		ranUe.handedOver = false
 		return nil, fmt.Errorf("send handover command to UE: %v", err)
@@ -620,6 +643,19 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		g.XnLog.Infof("Forward drain complete for UE %s (leg quiescent)", hoCtx.Imsi)
 	}
 
+	if keepSecondary {
+		// Swap to the N3IWF without release: this gNB is the SN now. Use the
+		// DC UL TEID the core assigned to the secondary leg.
+		if t, derr := hex.DecodeString(complete.UlDcTeid); derr == nil && len(t) == 4 {
+			ranUe.SetUlTeid(t)
+		}
+		// No longer the master: the UE's N1 lives on the N3IWF; when the
+		// secondary is released the UE closes this connection (lifecycle EOF).
+		ranUe.handedOver = true
+		g.XnLog.Infof("Role swap complete: the N3IWF is the master for UE %s; this gNB stays the secondary "+
+			"(UL DC TEID %s)", hoCtx.Imsi, complete.UlDcTeid)
+		return &complete, nil
+	}
 	g.XnLog.Infof("Handover complete: UE %s moved to new master (UL primary TEID %s); "+
 		"this gNB no longer serves it", hoCtx.Imsi, complete.UlPrimaryTeid)
 	return &complete, nil
@@ -663,7 +699,15 @@ func (g *Gnb) completePendingHandover(imsi string, ranUe *RanUe) error {
 	includeDcExt := false
 	var secondaryDlTeid []byte
 	secondaryN3Ip := ""
-	if entry.release {
+	if entry.ctx.SourceN3iwf {
+		// Role swap back from an N3IWF master: the session has no NR-DC leg
+		// at the core (the N3IWF leg is the primary tunnel). Switch the
+		// primary to this gNB without the DC extension (the SMF can only
+		// re-point an active DC tunnel at a path switch), then re-add the
+		// N3IWF leg as the DC leg with a Modify Indication.
+		g.XnLog.Infof("Role swap back from N3IWF: primary DL -> this gNB, then re-add the N3IWF leg %s@%s as SN",
+			entry.ctx.SecondaryDlTeid, entry.ctx.SecondaryN3Ip)
+	} else if entry.release {
 		// Option B (3GPP TS 37.340 §10.4.2 fig 10.4.2-1): do NOT collapse the
 		// DL onto this gNB at the PathSwitch. Instead keep the released node's
 		// leg (old-MN) serving DL by carrying it UNCHANGED in the DC ext, so
@@ -712,6 +756,26 @@ func (g *Gnb) completePendingHandover(imsi string, ranUe *RanUe) error {
 
 	if len(ack.ulPrimaryTeid) > 0 {
 		ranUe.SetUlTeid(ack.ulPrimaryTeid)
+	}
+
+	if entry.ctx.SourceN3iwf {
+		complete := XnHandoverAckMsg{
+			Accepted:      true,
+			UlPrimaryTeid: hex.EncodeToString(ack.ulPrimaryTeid),
+		}
+		dcTeid, derr := hex.DecodeString(entry.ctx.SecondaryDlTeid)
+		if derr != nil || len(dcTeid) != 4 || entry.ctx.SecondaryN3Ip == "" {
+			complete.Reason = "no N3IWF leg in the handover context: N3IWF not re-added as SN"
+		} else if ulDc, err := g.sendDcAddIndication(ranUe, dcTeid, entry.ctx.SecondaryN3Ip); err != nil {
+			g.XnLog.Errorf("Re-adding the N3IWF leg as SN for UE %s failed: %v", imsi, err)
+			complete.Reason = "N3IWF leg not re-added as SN: " + err.Error()
+		} else {
+			complete.UlDcTeid = hex.EncodeToString(ulDc)
+			g.XnLog.Infof("N3IWF leg re-added as the secondary for UE %s (UL DC TEID %s)", imsi, complete.UlDcTeid)
+		}
+		g.notifyHandoverComplete(entry, imsi, complete)
+		g.XnLog.Infof("Role swap back complete: this gNB is now the master for UE %s, the N3IWF is the secondary", imsi)
+		return nil
 	}
 
 	if entry.release {
@@ -802,7 +866,11 @@ func (g *Gnb) processHandoverAttach(ranUe *RanUe, imsi string) error {
 		ranUe.SetUlTeid(ulTeid)
 	}
 	ranUe.SetDlTeid(entry.targetDlTeid)
-	ranUe.ActivateNrdc()
+	if !entry.ctx.SourceN3iwf {
+		ranUe.ActivateNrdc()
+	}
+	// From an N3IWF master the NR-DC leg is re-added after the path switch
+	// (completePendingHandover); the Modify Confirm then activates NR-DC.
 
 	g.dlTeidToUe.Store(hex.EncodeToString(ranUe.GetDlTeid()), ranUe)
 	g.imsiTodlTeidAndUeType.Store(imsi, dlTeidAndUeType{
@@ -830,4 +898,39 @@ func (g *Gnb) processHandoverAttach(ranUe *RanUe, imsi string) error {
 	g.RanLog.Infof("UE %s data plane wired; sent handover ready", imsi)
 
 	return g.completePendingHandover(imsi, ranUe)
+}
+
+// sendDcAddIndication adds an existing leg (dcTeid@dcN3Ip, e.g. the N3IWF's)
+// as the NR-DC secondary of this master's session: a PDU Session Resource
+// Modify Indication whose transfer carries this gNB's own DL tunnel plus the
+// AdditionalDLQosFlowPerTNLInformation of the secondary. The AMF forwards it
+// to the SMF (no N3IWF SN-Add: the DC leg is already present), which
+// activates the DC tunnel and confirms with its UL TEID.
+func (g *Gnb) sendDcAddIndication(ranUe *RanUe, dcTeid []byte, dcN3Ip string) ([]byte, error) {
+	transfer := buildPDUSessionResourceModifyIndicationTransfer(ranUe.GetDlTeid(), g.ranN3Ip, 1)
+	transfer.AdditionalDLQosFlowPerTNLInformation = &ie.QosFlowPerTNLInformationList{
+		List: []ie.QosFlowPerTNLInformationItem{buildDCQosFlowPerTNLInformationItem(dcTeid, dcN3Ip)},
+	}
+	raw, err := ie.MarshalBinary(&transfer)
+	if err != nil {
+		return nil, fmt.Errorf("marshal modify indication transfer: %v", err)
+	}
+	indication, err := getPDUSessionResourceModifyIndication(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), constant.PDU_SESSION_ID, raw)
+	if err != nil {
+		return nil, fmt.Errorf("build modify indication: %v", err)
+	}
+	if _, err := g.n2Conn.Write(indication); err != nil {
+		return nil, fmt.Errorf("send modify indication: %v", err)
+	}
+	g.NgapLog.Infof("Sent PDU Session Resource Modify Indication (DC add %s@%s) to AMF",
+		hex.EncodeToString(dcTeid), dcN3Ip)
+	select {
+	case <-ranUe.GetPduSessionModifyIndicationCompleteChan():
+	case <-time.After(5 * time.Second):
+		return nil, fmt.Errorf("timeout waiting for PDU Session Resource Modify Confirm")
+	}
+	if len(ranUe.lastModCfmUlTeid) != 4 {
+		return nil, fmt.Errorf("modify confirm without a UL tunnel")
+	}
+	return ranUe.lastModCfmUlTeid, nil
 }
