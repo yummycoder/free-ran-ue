@@ -75,6 +75,11 @@ type RanUe struct {
 	// gNB; the subsequent N1 EOF is expected lifecycle, not an error.
 	handedOver bool
 
+	// lastModCfmUlTeid is the UL TEID carried by the last PDU Session Resource
+	// Modify Confirm (the DC UL TEID after a DC-add indication). Written by the
+	// NGAP dispatcher before it signals pduSessionModifyIndicationCompleteChan.
+	lastModCfmUlTeid []byte
+
 	// Data-forwarding baseline: while a handover is in flight the source
 	// relays this UE's DL to the target over this Xn conn instead of dropping.
 	forwardConn net.Conn

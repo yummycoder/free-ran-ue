@@ -30,6 +30,7 @@ const (
 	UE_HANDOVER_COMMAND          = "handover command"
 	UE_HANDOVER_ATTACH           = "handover attach"
 	UE_HANDOVER_READY            = "handover ready"
+	UE_SECONDARY_RELEASE         = "secondary release" // N3IWF master -> UE: the retained gNB secondary is released
 	UE_IMSI_PREFIX               = "imsi-"
 )
 

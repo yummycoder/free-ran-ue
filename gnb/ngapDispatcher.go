@@ -321,6 +321,28 @@ func (d *ngapDispatcher) pduSessionResourceModifyIndicationProcessor(g *Gnb, msg
 		return
 	}
 
+	// Remember the confirmed UL TEID (DC UL TEID after a DC-add indication)
+	// for the waiter (role swap back from an N3IWF master).
+	ranUe.lastModCfmUlTeid = nil
+	if msg.PDUSessionResourceModifyListModCfm != nil {
+		for _, item := range msg.PDUSessionResourceModifyListModCfm.List {
+			if item.PDUSessionResourceModifyConfirmTransfer == nil {
+				continue
+			}
+			var cfm ie.PDUSessionResourceModifyConfirmTransfer
+			if err := ie.UnmarshalBinary(*item.PDUSessionResourceModifyConfirmTransfer, &cfm); err != nil {
+				g.NgapLog.Warnf("Error unmarshal modify confirm transfer: %v", err)
+				break
+			}
+			if cfm.ULNGUUPTNLInformation != nil {
+				if gtp, ok := cfm.ULNGUUPTNLInformation.Choice.(*ie.GTPTunnel); ok && gtp.GTPTEID != nil {
+					ranUe.lastModCfmUlTeid = append([]byte(nil), gtp.GTPTEID.Value...)
+				}
+			}
+			break
+		}
+	}
+
 	// send confirm to Xn for update xnUE ULTEID
 	if !ranUe.IsNrdcActivated() && ranUe.dcTargetXnIp != "" {
 		xnIp, xnPort := g.xnInterface.xnDialIp, g.xnInterface.xnDialPort
