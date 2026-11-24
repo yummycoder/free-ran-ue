@@ -1338,6 +1338,11 @@ func (u *Ue) performSwapToN3iwf(cpIp string, cpPort int, keepSecondary bool) {
 	u.swapPending = p
 	u.ranControlPlaneConn = newCp // N1 reads now come from the relay (verdict, later commands)
 	u.rwLock.Unlock()
+	// Wake the N1 read loop, which may sit in a read on the old master (1 s
+	// deadline), so that it serves the relay (and the verdict) right away.
+	if p.oldCp != nil {
+		_ = p.oldCp.SetReadDeadline(time.Now())
+	}
 	u.RanLog.Infof("Swap to N3IWF: N1 relay %s:%d attached in %v; old master kept until the verdict",
 		cpIp, cpPort, time.Since(start))
 }
