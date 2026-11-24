@@ -72,7 +72,7 @@ func TestSwapV2NgapRoundTrip(t *testing.T) {
 func TestSwapV2DecodeAmf(t *testing.T) {
 	for name, h := range map[string]string{
 		"hocmd":  "200c0033000005000a00020007005500020003001d000100003b40050000010100006a0012117b226163636570746564223a747275657d",
-		"relcmd": "002900110000020072000400070003000f40020080",
+		"relcmd": "002900110000020072000400070003000f40020b00",
 	} {
 		b, _ := hexDecode(h)
 		m, err := message.Parse(b)
@@ -86,8 +86,9 @@ func TestSwapV2DecodeAmf(t *testing.T) {
 				t.Fatalf("hocmd: %T %+v", m, m)
 			}
 		case "relcmd":
-			if _, ok := m.(*message.UEContextReleaseCommand); !ok {
-				t.Fatalf("relcmd: %T", m)
+			rc, ok := m.(*message.UEContextReleaseCommand)
+			if !ok || !isRoleSwapRelease(rc) {
+				t.Fatalf("relcmd: %T, role-swap cause not recognised", m)
 			}
 		}
 	}

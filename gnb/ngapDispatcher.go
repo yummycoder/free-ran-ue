@@ -283,9 +283,11 @@ func (d *ngapDispatcher) ueContextReleaseProcessor(g *Gnb, msg *message.UEContex
 		return
 	}
 
-	if ranUe.handedOver {
-		// This gNB is (or was) the NR-DC secondary after a role swap to the
-		// N3IWF: release after the End Marker, not at once.
+	if ranUe.handedOver && isRoleSwapRelease(msg) {
+		// This gNB is the NR-DC secondary after a role swap to the N3IWF and
+		// the AMF releases it for that (dedicated cause): release after the
+		// End Marker, not at once. Any other release (e.g. after a failed
+		// swap the UE reverted to this gNB) is handled as usual.
 		go g.releaseSecondaryAfterEndMarker(ranUe)
 		return
 	}

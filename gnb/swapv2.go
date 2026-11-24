@@ -328,3 +328,13 @@ func (g *Gnb) releaseSecondaryAfterEndMarker(ranUe *RanUe) {
 	g.RanLog.Infof("Secondary release of UE %s done in %v (end marker: %v after %v)", imsi,
 		time.Since(start), sawEm, emWait)
 }
+
+// isRoleSwapRelease: the AMF releases this gNB as the secondary of a role
+// swap (cause radioNetwork release-due-to-CN-detected-mobility).
+func isRoleSwapRelease(msg *message.UEContextReleaseCommand) bool {
+	if msg == nil || msg.Cause == nil {
+		return false
+	}
+	rn, ok := msg.Cause.Choice.(*ie.CauseRadioNetwork)
+	return ok && rn.Value == ie.CauseRadioNetworkPresentReleaseDueToCnDetectedMobility
+}
