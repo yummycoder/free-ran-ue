@@ -406,6 +406,12 @@ func (g *Gnb) connectToAmf() error {
 		return fmt.Errorf("error connecting to AMF: %v", err)
 	}
 	g.SctpLog.Debugln("Dial SCTP to AMF success")
+	// No Nagle on N2: back-to-back NGAP messages (e.g. HandoverRequestAcknowledge
+	// then PathSwitchRequest in a role swap back) must not wait for the AMF's
+	// delayed SACK (~200 ms).
+	if err := conn.SetNoDelay(1); err != nil {
+		g.SctpLog.Warnf("SCTP_NODELAY on N2: %v", err)
+	}
 
 	info, err := conn.GetDefaultSentParam()
 	if err != nil {
