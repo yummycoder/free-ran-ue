@@ -86,6 +86,8 @@ type Ue struct {
 	masterIsN3iwf bool
 	secondaryCp   net.Conn
 	secondaryDp   net.Conn
+	// secondaryDrainStart: when the secondary started draining (v2 release)
+	secondaryDrainStart time.Time
 	// swapPending holds the old master's connections between "handover ready"
 	// from the N3IWF and its "swap complete"/"swap failed" verdict.
 	swapPending *pendingN3iwfSwap
@@ -766,6 +768,8 @@ func (u *Ue) waitForRanMessage(ctx context.Context, wg *sync.WaitGroup) {
 				go u.performHandover([]byte(payload))
 			case strings.HasPrefix(msg, constant.UE_SECONDARY_RELEASE):
 				go u.releaseSecondary()
+			case strings.HasPrefix(msg, constant.UE_SECONDARY_DRAIN):
+				go u.drainSecondary("release-secondary")
 			case strings.HasPrefix(msg, constant.UE_SECONDARY_CLOSED):
 				go u.closeSecondaryAfterGrace()
 			case strings.HasPrefix(msg, constant.UE_SECONDARY_RESTORE):
@@ -844,6 +848,9 @@ func (u *Ue) setupTunnelDevice() error {
 
 			tmp := make([]byte, n)
 			copy(tmp, buffer[:n])
+			if u.dpEndMarker(tmp) {
+				continue
+			}
 			u.readFromRan <- tmp
 		}
 	}(u.ranDataPlaneConn)
@@ -864,6 +871,9 @@ func (u *Ue) setupTunnelDevice() error {
 
 				tmp := make([]byte, n)
 				copy(tmp, buffer[:n])
+				if u.dpEndMarker(tmp) {
+					continue
+				}
 				u.readFromRan <- tmp
 			}
 		}()
@@ -1005,6 +1015,9 @@ func (u *Ue) updateDataPlane() {
 
 				tmp := make([]byte, n)
 				copy(tmp, buffer[:n])
+				if u.dpEndMarker(tmp) {
+					continue
+				}
 				u.readFromRan <- tmp
 			}
 		}()
@@ -1071,6 +1084,9 @@ func (u *Ue) updateDataPlaneTo(payload []byte) {
 			}
 			tmp := make([]byte, n)
 			copy(tmp, buffer[:n])
+			if u.dpEndMarker(tmp) {
+				continue
+			}
 			u.readFromRan <- tmp
 		}
 	}()
@@ -1161,6 +1177,9 @@ func (u *Ue) performHandover(payload []byte) {
 			}
 			tmp := make([]byte, n)
 			copy(tmp, buffer[:n])
+			if u.dpEndMarker(tmp) {
+				continue
+			}
 			u.readFromRan <- tmp
 		}
 	}()
@@ -1385,21 +1404,15 @@ func (u *Ue) finishSwapToN3iwf(ok, keepOverride bool, why string) {
 		return
 	}
 	u.runRoleHook("n3iwf")
-	if p.oldCp != nil {
-		if err := p.oldCp.Close(); err != nil {
-			u.RanLog.Warnf("Error close old control plane: %+v", err)
-		}
-	}
-	if p.oldDp != nil {
-		grace := swapDpGrace()
-		time.AfterFunc(grace, func() {
-			if err := p.oldDp.Close(); err != nil {
-				u.RanLog.Warnf("Error close old data plane: %+v", err)
-			}
-			u.RanLog.Infof("Swap to N3IWF: old master data plane closed after %v grace", grace)
-		})
-	}
-	u.RanLog.Infof("Swap to N3IWF complete in %v: the N3IWF is the master, the old gNB is released", time.Since(p.start))
+	// v2: the old gNB is released at the core with an End Marker; it sends
+	// its data-plane end marker after the last DL packet. Keep its
+	// connections as a draining secondary until then.
+	u.rwLock.Lock()
+	u.secondaryCp, u.secondaryDp = p.oldCp, p.oldDp
+	u.rwLock.Unlock()
+	u.drainSecondary("swap to N3IWF")
+	u.RanLog.Infof("Swap to N3IWF complete in %v: the N3IWF is the master, the old gNB is being released "+
+		"(draining until its end marker)", time.Since(p.start))
 }
 
 // closeSecondary closes a retained gNB secondary's connections.
@@ -1438,6 +1451,64 @@ func (u *Ue) releaseSecondary() {
 		u.RanLog.Errorf("Secondary release: confirm to the N3IWF: %v", err)
 	}
 	u.RanLog.Infoln("Secondary release: uplink moved to the N3IWF leg; waiting for the core release")
+}
+
+// dpEndMarker consumes the gNB's in-band data-plane end marker: the released
+// gNB secondary delivered its last DL packet. Close it now.
+func (u *Ue) dpEndMarker(pkt []byte) bool {
+	if len(pkt) != len(constant.UE_DATA_PLANE_END_MARKER) || string(pkt) != constant.UE_DATA_PLANE_END_MARKER {
+		return false
+	}
+	u.rwLock.RLock()
+	has := u.secondaryCp != nil || u.secondaryDp != nil
+	since := u.secondaryDrainStart
+	u.rwLock.RUnlock()
+	if !has {
+		u.RanLog.Infoln("Data-plane end marker without a draining secondary: ignored")
+		return true
+	}
+	go func() {
+		u.closeSecondary()
+		if since.IsZero() {
+			u.RanLog.Infoln("Secondary released at its end marker: the N3IWF is the only leg")
+		} else {
+			u.RanLog.Infof("Secondary released at its end marker, %v after the drain started: the N3IWF is the only leg",
+				time.Since(since))
+		}
+	}()
+	return true
+}
+
+// drainSecondary keeps the gNB secondary's DL open until its end marker, with
+// a fallback close.
+func (u *Ue) drainSecondary(why string) {
+	u.rwLock.Lock()
+	cp, dp := u.secondaryCp, u.secondaryDp
+	u.secondaryDrainStart = time.Now()
+	if dp != nil && u.ranDataPlaneConn == dp {
+		u.ranDataPlaneConn = nil // uplink is on the N3IWF leg now
+	}
+	u.rwLock.Unlock()
+	if cp == nil && dp == nil {
+		return
+	}
+	wait := secondaryDrainLimit()
+	time.AfterFunc(wait, func() {
+		u.rwLock.RLock()
+		same := u.secondaryCp == cp && u.secondaryDp == dp && (cp != nil || dp != nil)
+		u.rwLock.RUnlock()
+		if same {
+			u.closeSecondary()
+			u.RanLog.Warnf("Secondary (%s): no end marker within %v, closed anyway", why, wait)
+		}
+	})
+}
+
+func secondaryDrainLimit() time.Duration {
+	if v, err := strconv.Atoi(os.Getenv("UE_SECONDARY_DRAIN_MS")); err == nil && v > 0 {
+		return time.Duration(v) * time.Millisecond
+	}
+	return 3 * time.Second
 }
 
 func (u *Ue) closeSecondaryAfterGrace() {

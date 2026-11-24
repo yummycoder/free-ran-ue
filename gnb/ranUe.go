@@ -1,12 +1,12 @@
 package gnb
 
 import (
-	"sync/atomic"
-	"time"
 	"fmt"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
 	"github.com/free5gc/nas/ie"
@@ -74,6 +74,10 @@ type RanUe struct {
 	// handedOver marks that this UE was commanded to re-anchor to another
 	// gNB; the subsequent N1 EOF is expected lifecycle, not an error.
 	handedOver bool
+	// endMarkerSeen: a GTP-U End Marker arrived for this UE's DL TEID.
+	endMarkerSeen atomic.Bool
+	// releasing: a graceful secondary release is running.
+	releasing atomic.Bool
 
 	// lastModCfmUlTeid is the UL TEID carried by the last PDU Session Resource
 	// Modify Confirm (the DC UL TEID after a DC-add indication). Written by the

@@ -94,6 +94,9 @@ func forwardGtpPacketToN3Conn(ctx context.Context, n3Conn *net.UDPConn, upfAddr 
 	}
 }
 
+// endMarkerHook handles GTP-U End Markers (set by the Gnb at start).
+var endMarkerHook func(pkt []byte)
+
 // receive GTP packet from N3 connection and forward to UE according to the GTP header's TEID
 func receiveGtpPacketFromN3Conn(ctx context.Context, n3Conn *net.UDPConn, ranDataPlaneServer *net.UDPConn, gnbLogger *logger.GnbLogger, dlTeidToUe *sync.Map) {
 	buffer := make([]byte, 4096)
@@ -115,6 +118,12 @@ func receiveGtpPacketFromN3Conn(ctx context.Context, n3Conn *net.UDPConn, ranDat
 		gnbLogger.GtpLog.Tracef("Received %d bytes of GTP packet from N3 connection: %+v", n, buffer[:n])
 		gnbLogger.GtpLog.Tracef("Received %d bytes of GTP packet from N3 connection", n)
 
+		if buffer[1] == gtpMsgTypeEndMarker {
+			if endMarkerHook != nil {
+				endMarkerHook(buffer[:n])
+			}
+			continue
+		}
 		tmp := make([]byte, n)
 		copy(tmp, buffer[:n])
 		forwardPacketToUe(tmp, ranDataPlaneServer, dlTeidToUe, gnbLogger)

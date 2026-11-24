@@ -92,6 +92,7 @@ type Gnb struct {
 	pendingHandover       sync.Map // imsi -> *pendingHandoverEntry (handover target side)
 	forwardBuffer         sync.Map // imsi -> *forwardQueue (target: buffered forwarded DL)
 	pathSwitchAckChans    sync.Map // ranUeNgapId -> chan pathSwitchAckResult
+	hoPrepWaiters         sync.Map // ranUeNgapId -> chan hoPrepResult (HandoverRequired toward the N3IWF)
 
 	gtpChannel chan []byte
 
@@ -552,6 +553,7 @@ func (g *Gnb) startGtpProcessor(ctx context.Context) {
 	go forwardGtpPacketToN3Conn(ctx, g.n3Conn, g.upfN3Addr, g.gtpChannel, g.GnbLogger)
 	g.GtpLog.Debugln("Forward GTP packet to N3 connection started")
 
+	endMarkerHook = func(pkt []byte) { handleEndMarker(pkt, g.ranDataPlaneServer, &g.dlTeidToUe, g) }
 	go receiveGtpPacketFromN3Conn(ctx, g.n3Conn, g.ranDataPlaneServer, g.GnbLogger, &g.dlTeidToUe)
 	g.GtpLog.Debugln("Receive GTP packet from N3 connection started")
 

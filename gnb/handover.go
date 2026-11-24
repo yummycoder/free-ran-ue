@@ -387,6 +387,8 @@ type ConsoleGnbUeHandoverRequest struct {
 	PduSessionId     int64  `json:"pduSessionId"`
 	TargetXn         string `json:"targetXn,omitempty"`
 	ReleaseSecondary bool   `json:"releaseSecondary,omitempty"`
+	// TargetN3iwf (v2): role swap to the in-core N3IWF through the AMF (no Xn).
+	TargetN3iwf bool `json:"targetN3iwf,omitempty"`
 }
 
 type ConsoleGnbUeHandoverResponse struct {
@@ -441,7 +443,13 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 		return
 	}
 
-	ack, err := g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary)
+	var ack *XnHandoverAckMsg
+	var err error
+	if request.TargetN3iwf {
+		ack, err = g.processSwapToN3iwfViaAmf(ranUe, request.PduSessionId, request.ReleaseSecondary)
+	} else {
+		ack, err = g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary)
+	}
 	if err != nil {
 		g.ApiLog.Errorf("Error process handover: %v", err)
 		c.JSON(http.StatusInternalServerError, ConsoleGnbUeHandoverResponse{
@@ -450,8 +458,12 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 		return
 	}
 
+	msgText := fmt.Sprintf("UE %s handover success", request.Imsi)
+	if request.TargetN3iwf {
+		msgText = fmt.Sprintf("UE %s handover command sent (target: N3IWF via the AMF)", request.Imsi)
+	}
 	c.JSON(http.StatusOK, ConsoleGnbUeHandoverResponse{
-		Message:       fmt.Sprintf("UE %s handover success", request.Imsi),
+		Message:       msgText,
 		UlPrimaryTeid: ack.UlPrimaryTeid,
 		UlDcTeid:      ack.UlDcTeid,
 	})
@@ -700,12 +712,15 @@ func (g *Gnb) completePendingHandover(imsi string, ranUe *RanUe) error {
 	var secondaryDlTeid []byte
 	secondaryN3Ip := ""
 	if entry.ctx.SourceN3iwf {
-		// Role swap back from an N3IWF master: the session has no NR-DC leg
-		// at the core (the N3IWF leg is the primary tunnel). Switch the
-		// primary to this gNB without the DC extension (the SMF can only
-		// re-point an active DC tunnel at a path switch), then re-add the
-		// N3IWF leg as the DC leg with a Modify Indication.
-		g.XnLog.Infof("Role swap back from N3IWF: primary DL -> this gNB, then re-add the N3IWF leg %s@%s as SN",
+		// Role swap back from an N3IWF master (v2): one PathSwitchRequest,
+		// primary DL -> this gNB, DC ext = the N3IWF leg. The SMF activates DC
+		// in the same step, so no flow moves to this gNB first.
+		if t, derr := hex.DecodeString(entry.ctx.SecondaryDlTeid); derr == nil {
+			secondaryDlTeid = t
+		}
+		secondaryN3Ip = entry.ctx.SecondaryN3Ip
+		includeDcExt = len(secondaryDlTeid) == 4 && secondaryN3Ip != ""
+		g.XnLog.Infof("Role swap back from N3IWF: primary DL -> this gNB, DC ext = N3IWF leg %s@%s",
 			entry.ctx.SecondaryDlTeid, entry.ctx.SecondaryN3Ip)
 	} else if entry.release {
 		// Option B (3GPP TS 37.340 §10.4.2 fig 10.4.2-1): do NOT collapse the
@@ -759,21 +774,14 @@ func (g *Gnb) completePendingHandover(imsi string, ranUe *RanUe) error {
 	}
 
 	if entry.ctx.SourceN3iwf {
-		complete := XnHandoverAckMsg{
+		if includeDcExt {
+			ranUe.ActivateNrdc()
+		}
+		g.notifyHandoverComplete(entry, imsi, XnHandoverAckMsg{
 			Accepted:      true,
 			UlPrimaryTeid: hex.EncodeToString(ack.ulPrimaryTeid),
-		}
-		dcTeid, derr := hex.DecodeString(entry.ctx.SecondaryDlTeid)
-		if derr != nil || len(dcTeid) != 4 || entry.ctx.SecondaryN3Ip == "" {
-			complete.Reason = "no N3IWF leg in the handover context: N3IWF not re-added as SN"
-		} else if ulDc, err := g.sendDcAddIndication(ranUe, dcTeid, entry.ctx.SecondaryN3Ip); err != nil {
-			g.XnLog.Errorf("Re-adding the N3IWF leg as SN for UE %s failed: %v", imsi, err)
-			complete.Reason = "N3IWF leg not re-added as SN: " + err.Error()
-		} else {
-			complete.UlDcTeid = hex.EncodeToString(ulDc)
-			g.XnLog.Infof("N3IWF leg re-added as the secondary for UE %s (UL DC TEID %s)", imsi, complete.UlDcTeid)
-		}
-		g.notifyHandoverComplete(entry, imsi, complete)
+			UlDcTeid:      hex.EncodeToString(ack.ulDcTeid),
+		})
 		g.XnLog.Infof("Role swap back complete: this gNB is now the master for UE %s, the N3IWF is the secondary", imsi)
 		return nil
 	}
@@ -828,6 +836,14 @@ func (g *Gnb) completePendingHandover(imsi string, ranUe *RanUe) error {
 }
 
 func (g *Gnb) notifyHandoverComplete(entry *pendingHandoverEntry, imsi string, msg XnHandoverAckMsg) {
+	if entry.xnConn == nil {
+		// Prepared through the AMF (v2): the AMF's PathSwitch handling
+		// releases the source; there is no Xn connection to answer on.
+		if !msg.Accepted {
+			g.XnLog.Errorf("Handover of UE %s (prepared through the AMF) failed: %s", imsi, msg.Reason)
+		}
+		return
+	}
 	payload, err := json.Marshal(msg)
 	if err != nil {
 		g.XnLog.Errorf("Error marshal handover complete: %v", err)

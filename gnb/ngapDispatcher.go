@@ -62,6 +62,15 @@ func (d *ngapDispatcher) dispatch(g *Gnb, ngapRaw []byte) {
 	case *message.PathSwitchRequestAcknowledge:
 		g.NgapLog.Debugln("Processing NGAP Path Switch Request Acknowledge")
 		d.pathSwitchRequestAcknowledgeProcessor(g, msg)
+	case *message.HandoverCommand:
+		g.NgapLog.Debugln("Processing NGAP Handover Command")
+		d.handoverCommandProcessor(g, msg)
+	case *message.HandoverPreparationFailure:
+		g.NgapLog.Warnln("Processing NGAP Handover Preparation Failure")
+		d.handoverPreparationFailureProcessor(g, msg)
+	case *message.HandoverRequest:
+		g.NgapLog.Debugln("Processing NGAP Handover Request")
+		go d.handoverRequestProcessor(g, msg)
 	case *message.PathSwitchRequestFailure:
 		g.NgapLog.Warnln("Processing NGAP Path Switch Request Failure")
 		d.pathSwitchRequestFailureProcessor(g, msg)
@@ -271,6 +280,13 @@ func (d *ngapDispatcher) ueContextReleaseProcessor(g *Gnb, msg *message.UEContex
 
 	if ranUe.GetAmfUeId() != amfUeNgapId {
 		g.NgapLog.Errorf("Error ue context release: Ran UE with ranUeNgapId %d has amfUeNgapId %d, expected %d", ranUeNgapId, ranUe.GetAmfUeId(), amfUeNgapId)
+		return
+	}
+
+	if ranUe.handedOver {
+		// This gNB is (or was) the NR-DC secondary after a role swap to the
+		// N3IWF: release after the End Marker, not at once.
+		go g.releaseSecondaryAfterEndMarker(ranUe)
 		return
 	}
 
