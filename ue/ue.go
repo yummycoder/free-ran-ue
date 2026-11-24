@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
@@ -1305,6 +1306,9 @@ func swapDpGrace() time.Duration {
 }
 
 type pendingN3iwfSwap struct {
+	// dpEnded: the old gNB's data-plane end marker arrived before the verdict
+	// (the N3IWF releases the old gNB right after the path switch).
+	dpEnded             atomic.Bool
 	oldCp, oldDp, relay net.Conn
 	keepSecondary       bool
 	start               time.Time
@@ -1394,6 +1398,10 @@ func (u *Ue) finishSwapToN3iwf(ok, keepOverride bool, why string) {
 	if p.keepSecondary {
 		u.secondaryCp, u.secondaryDp = p.oldCp, p.oldDp // ranDataPlaneConn stays the gNB leg
 	} else {
+		// v2: the old gNB drains as the secondary until its end marker; set
+		// under the same lock that clears swapPending so an end marker is
+		// never missed in between.
+		u.secondaryCp, u.secondaryDp = p.oldCp, p.oldDp
 		u.ranDataPlaneConn = nil
 	}
 	u.rwLock.Unlock()
@@ -1405,12 +1413,12 @@ func (u *Ue) finishSwapToN3iwf(ok, keepOverride bool, why string) {
 	}
 	u.runRoleHook("n3iwf")
 	// v2: the old gNB is released at the core with an End Marker; it sends
-	// its data-plane end marker after the last DL packet. Keep its
-	// connections as a draining secondary until then.
-	u.rwLock.Lock()
-	u.secondaryCp, u.secondaryDp = p.oldCp, p.oldDp
-	u.rwLock.Unlock()
+	// its data-plane end marker after the last DL packet (secondary set above).
 	u.drainSecondary("swap to N3IWF")
+	if p.dpEnded.Load() {
+		u.closeSecondary()
+		u.RanLog.Infoln("Secondary released at its end marker (received before the verdict): the N3IWF is the only leg")
+	}
 	u.RanLog.Infof("Swap to N3IWF complete in %v: the N3IWF is the master, the old gNB is being released "+
 		"(draining until its end marker)", time.Since(p.start))
 }
@@ -1462,8 +1470,14 @@ func (u *Ue) dpEndMarker(pkt []byte) bool {
 	u.rwLock.RLock()
 	has := u.secondaryCp != nil || u.secondaryDp != nil
 	since := u.secondaryDrainStart
+	pending := u.swapPending
 	u.rwLock.RUnlock()
 	if !has {
+		if pending != nil {
+			pending.dpEnded.Store(true)
+			u.RanLog.Infoln("Data-plane end marker from the old master before the swap verdict: closing it at the verdict")
+			return true
+		}
 		u.RanLog.Infoln("Data-plane end marker without a draining secondary: ignored")
 		return true
 	}
