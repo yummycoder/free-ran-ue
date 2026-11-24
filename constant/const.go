@@ -31,6 +31,8 @@ const (
 	UE_HANDOVER_ATTACH           = "handover attach"
 	UE_HANDOVER_READY            = "handover ready"
 	UE_SECONDARY_RELEASE         = "secondary release" // N3IWF master -> UE: the retained gNB secondary is released
+	UE_SWAP_COMPLETE             = "swap complete"     // N3IWF -> UE: role swap to the N3IWF committed at the core
+	UE_SWAP_FAILED               = "swap failed"       // N3IWF -> UE: role swap aborted, revert N1 to the old master
 	UE_IMSI_PREFIX               = "imsi-"
 )
 
