@@ -92,7 +92,8 @@ type Ue struct {
 	// earlyDpEnd: a data-plane end marker that arrived while no secondary or
 	// pending swap was registered (it can beat the UE's handling of the
 	// N3IWF's "handover ready"); applied at the swap verdict if recent.
-	earlyDpEnd time.Time
+	earlyDpEnd     time.Time
+	earlyDpEndConn net.Conn
 	// swapPending holds the old master's connections between "handover ready"
 	// from the N3IWF and its "swap complete"/"swap failed" verdict.
 	swapPending *pendingN3iwfSwap
@@ -853,7 +854,7 @@ func (u *Ue) setupTunnelDevice() error {
 
 			tmp := make([]byte, n)
 			copy(tmp, buffer[:n])
-			if u.dpEndMarker(tmp) {
+			if u.dpEndMarker(conn, tmp) {
 				continue
 			}
 			u.readFromRan <- tmp
@@ -876,7 +877,7 @@ func (u *Ue) setupTunnelDevice() error {
 
 				tmp := make([]byte, n)
 				copy(tmp, buffer[:n])
-				if u.dpEndMarker(tmp) {
+				if u.dpEndMarker(u.dcRanDataPlaneConn, tmp) {
 					continue
 				}
 				u.readFromRan <- tmp
@@ -1020,7 +1021,7 @@ func (u *Ue) updateDataPlane() {
 
 				tmp := make([]byte, n)
 				copy(tmp, buffer[:n])
-				if u.dpEndMarker(tmp) {
+				if u.dpEndMarker(u.dcRanDataPlaneConn, tmp) {
 					continue
 				}
 				u.readFromRan <- tmp
@@ -1089,7 +1090,7 @@ func (u *Ue) updateDataPlaneTo(payload []byte) {
 			}
 			tmp := make([]byte, n)
 			copy(tmp, buffer[:n])
-			if u.dpEndMarker(tmp) {
+			if u.dpEndMarker(conn, tmp) {
 				continue
 			}
 			u.readFromRan <- tmp
@@ -1182,7 +1183,7 @@ func (u *Ue) performHandover(payload []byte) {
 			}
 			tmp := make([]byte, n)
 			copy(tmp, buffer[:n])
-			if u.dpEndMarker(tmp) {
+			if u.dpEndMarker(newDp, tmp) {
 				continue
 			}
 			u.readFromRan <- tmp
@@ -1388,6 +1389,7 @@ func (u *Ue) finishSwapToN3iwf(ok, keepOverride bool, why string) {
 	}
 	p.timer.Stop()
 	if !ok {
+		u.earlyDpEnd, u.earlyDpEndConn = time.Time{}, nil
 		u.ranControlPlaneConn = p.oldCp
 		u.rwLock.Unlock()
 		_ = p.relay.Close()
@@ -1407,11 +1409,11 @@ func (u *Ue) finishSwapToN3iwf(ok, keepOverride bool, why string) {
 		// never missed in between.
 		u.secondaryCp, u.secondaryDp = p.oldCp, p.oldDp
 		u.ranDataPlaneConn = nil
-		if !u.earlyDpEnd.IsZero() && time.Since(u.earlyDpEnd) < 2*time.Second {
+		if u.earlyDpEndConn != nil && u.earlyDpEndConn == p.oldDp && time.Since(u.earlyDpEnd) < 2*time.Second {
 			p.dpEnded.Store(true)
 		}
 	}
-	u.earlyDpEnd = time.Time{}
+	u.earlyDpEnd, u.earlyDpEndConn = time.Time{}, nil
 	u.rwLock.Unlock()
 
 	if p.keepSecondary {
@@ -1472,36 +1474,38 @@ func (u *Ue) releaseSecondary() {
 
 // dpEndMarker consumes the gNB's in-band data-plane end marker: the released
 // gNB secondary delivered its last DL packet. Close it now.
-func (u *Ue) dpEndMarker(pkt []byte) bool {
+func (u *Ue) dpEndMarker(conn net.Conn, pkt []byte) bool {
 	if len(pkt) != len(constant.UE_DATA_PLANE_END_MARKER) || string(pkt) != constant.UE_DATA_PLANE_END_MARKER {
 		return false
 	}
-	u.rwLock.RLock()
-	has := u.secondaryCp != nil || u.secondaryDp != nil
-	since := u.secondaryDrainStart
-	pending := u.swapPending
-	u.rwLock.RUnlock()
-	if !has {
-		if pending != nil {
-			pending.dpEnded.Store(true)
-			u.RanLog.Infoln("Data-plane end marker from the old master before the swap verdict: closing it at the verdict")
-			return true
-		}
-		u.rwLock.Lock()
-		u.earlyDpEnd = time.Now()
+	// All bookkeeping under the write lock: finishSwapToN3iwf publishes the
+	// secondary and clears swapPending under the same lock, so a marker is
+	// either recorded on the pending swap or finds the secondary.
+	u.rwLock.Lock()
+	switch {
+	case conn != nil && (conn == u.secondaryDp || conn == u.secondaryCp):
+		since := u.secondaryDrainStart
+		u.rwLock.Unlock()
+		go func() {
+			u.closeSecondary()
+			if since.IsZero() {
+				u.RanLog.Infoln("Secondary released at its end marker: the N3IWF is the only leg")
+			} else {
+				u.RanLog.Infof("Secondary released at its end marker, %v after the drain started: the N3IWF is the only leg",
+					time.Since(since))
+			}
+		}()
+	case u.swapPending != nil && conn != nil && conn == u.swapPending.oldDp:
+		u.swapPending.dpEnded.Store(true)
+		u.rwLock.Unlock()
+		u.RanLog.Infoln("Data-plane end marker from the old master before the swap verdict: closing it at the verdict")
+	default:
+		// It can beat the UE's handling of the N3IWF's "handover ready"
+		// (swapPending not yet published): remember which connection ended.
+		u.earlyDpEnd, u.earlyDpEndConn = time.Now(), conn
 		u.rwLock.Unlock()
 		u.RanLog.Infoln("Data-plane end marker without a draining secondary: kept for a pending swap verdict")
-		return true
 	}
-	go func() {
-		u.closeSecondary()
-		if since.IsZero() {
-			u.RanLog.Infoln("Secondary released at its end marker: the N3IWF is the only leg")
-		} else {
-			u.RanLog.Infof("Secondary released at its end marker, %v after the drain started: the N3IWF is the only leg",
-				time.Since(since))
-		}
-	}()
 	return true
 }
 
