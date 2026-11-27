@@ -1125,6 +1125,7 @@ func (u *Ue) performHandover(payload []byte) {
 		DpPort        int    `json:"dpPort"`
 		N3iwf         bool   `json:"n3iwf"`
 		KeepSecondary bool   `json:"keepSecondary"`
+		SnBridge      bool   `json:"snBridge"`
 	}
 	if err := json.Unmarshal(payload, &target); err != nil {
 		u.RanLog.Errorf("Error unmarshal handover command: %+v", err)
@@ -1143,6 +1144,18 @@ func (u *Ue) performHandover(payload []byte) {
 	// writer goroutine). Then detach the source data plane. Master-bound
 	// uplink is dropped for the interruption - TCP retransmits afterward; the
 	// writer never exits. DC-bound uplink is unaffected.
+	handoverDoneBridge := false
+	if target.SnBridge {
+		// SN bridge (experiment): the MN DL already rides the SN leg; move the
+		// MN uplink there too until the target is ready.
+		u.RanLog.Infoln("Handover with SN bridge: MN uplink via the SN leg")
+		u.runRoleHook("n3iwf")
+		defer func() {
+			if !handoverDoneBridge {
+				u.runRoleHook("gnb")
+			}
+		}()
+	}
 	u.setHandoverInProgress(true)
 	// Guarantee the flag is cleared on every exit path. On success it is
 	// cleared explicitly at the swap (writer resumes on newDp); on any early
@@ -1241,9 +1254,11 @@ func (u *Ue) performHandover(payload []byte) {
 	u.ranDataPlaneConn = newDp
 	u.masterIsN3iwf = false
 	u.rwLock.Unlock()
-	if fromN3iwf {
-		// Role swap back from the N3IWF: the MN leg is ueTun0 again.
+	if fromN3iwf || target.SnBridge {
+		// Role swap back from the N3IWF, or end of the SN bridge: the MN leg
+		// is ueTun0 again.
 		u.runRoleHook("gnb")
+		handoverDoneBridge = true
 	}
 
 	// New socket installed and target address wired (ready barrier passed):

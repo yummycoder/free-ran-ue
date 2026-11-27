@@ -87,6 +87,9 @@ type ueHandoverTarget struct {
 	// KeepSecondary: the old master stays as the secondary; the UE keeps its
 	// old CP/DP connections until a "secondary release".
 	KeepSecondary bool `json:"keepSecondary,omitempty"`
+	// SnBridge: the MN DL rides the SN leg during this handover; the UE moves
+	// its MN uplink to the SN leg until the target is ready.
+	SnBridge bool `json:"snBridge,omitempty"`
 }
 
 // pendingHandoverEntry is stored on the target between the Xn handover
@@ -389,6 +392,9 @@ type ConsoleGnbUeHandoverRequest struct {
 	ReleaseSecondary bool   `json:"releaseSecondary,omitempty"`
 	// TargetN3iwf (v2): role swap to the in-core N3IWF through the AMF (no Xn).
 	TargetN3iwf bool `json:"targetN3iwf,omitempty"`
+	// SnBridge (experiment): carry the MN DL on the SN leg during a gNB->gNB
+	// MN handover (see snbridge.go).
+	SnBridge bool `json:"snBridge,omitempty"`
 }
 
 type ConsoleGnbUeHandoverResponse struct {
@@ -448,7 +454,7 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 	if request.TargetN3iwf {
 		ack, err = g.processSwapToN3iwfViaAmf(ranUe, request.PduSessionId, request.ReleaseSecondary)
 	} else {
-		ack, err = g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary)
+		ack, err = g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary, request.SnBridge)
 	}
 	if err != nil {
 		g.ApiLog.Errorf("Error process handover: %v", err)
@@ -472,7 +478,7 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 // processMnToSnHandover transfers the UE context to the Xn peer (the current
 // secondary), which performs the path switch and becomes the new master.
 // This gNB keeps serving its leg, now as the secondary.
-func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp string, targetXnPort int, releaseSecondary bool) (*XnHandoverAckMsg, error) {
+func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp string, targetXnPort int, releaseSecondary bool, snBridge bool) (ret *XnHandoverAckMsg, retErr error) {
 	if targetXnIp == "" {
 		targetXnIp = g.xnInterface.xnDialIp
 		targetXnPort = g.xnInterface.xnDialPort
@@ -548,6 +554,18 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 	// Deferred (MN->MN') flow: push the re-anchor command to the UE over N1,
 	// then wait on the same Xn connection for the target's completion notice
 	// (the target sends its PathSwitchRequest only after the UE attaches).
+	// SN bridge (experiment): MN DL moves to the SN leg before the UE leaves.
+	bridged := false
+	if snBridge && !ack.TargetN3iwf {
+		bridged = g.startSnBridge(ranUe, pduSessionId)
+		if bridged {
+			defer func() {
+				if retErr != nil {
+					g.abortSnBridge(ranUe, pduSessionId)
+				}
+			}()
+		}
+	}
 	targetJson, err := json.Marshal(ueHandoverTarget{
 		CpIp:          ack.TargetCpIp,
 		CpPort:        ack.TargetCpPort,
@@ -555,6 +573,7 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		DpPort:        ack.TargetDpPort,
 		N3iwf:         ack.TargetN3iwf,
 		KeepSecondary: ack.TargetN3iwf && !releaseSecondary,
+		SnBridge:      bridged,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal ue handover target: %v", err)
