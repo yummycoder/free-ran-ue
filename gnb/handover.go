@@ -395,6 +395,9 @@ type ConsoleGnbUeHandoverRequest struct {
 	// SnBridge (experiment): carry the MN DL on the SN leg during a gNB->gNB
 	// MN handover (see snbridge.go).
 	SnBridge bool `json:"snBridge,omitempty"`
+	// UpfBuffer (experiment): hold the MN DL at the UPF during a gNB->gNB MN
+	// handover; it drains to the target after the PathSwitch.
+	UpfBuffer bool `json:"upfBuffer,omitempty"`
 }
 
 type ConsoleGnbUeHandoverResponse struct {
@@ -454,7 +457,7 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 	if request.TargetN3iwf {
 		ack, err = g.processSwapToN3iwfViaAmf(ranUe, request.PduSessionId, request.ReleaseSecondary)
 	} else {
-		ack, err = g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary, request.SnBridge)
+		ack, err = g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary, request.SnBridge, request.UpfBuffer)
 	}
 	if err != nil {
 		g.ApiLog.Errorf("Error process handover: %v", err)
@@ -478,7 +481,7 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 // processMnToSnHandover transfers the UE context to the Xn peer (the current
 // secondary), which performs the path switch and becomes the new master.
 // This gNB keeps serving its leg, now as the secondary.
-func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp string, targetXnPort int, releaseSecondary bool, snBridge bool) (ret *XnHandoverAckMsg, retErr error) {
+func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp string, targetXnPort int, releaseSecondary bool, snBridge bool, upfBuffer bool) (ret *XnHandoverAckMsg, retErr error) {
 	if targetXnIp == "" {
 		targetXnIp = g.xnInterface.xnDialIp
 		targetXnPort = g.xnInterface.xnDialPort
@@ -562,6 +565,17 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 			defer func() {
 				if retErr != nil {
 					g.abortSnBridge(ranUe, pduSessionId)
+				}
+			}()
+		}
+	}
+	// UPF buffer (experiment): the UPF holds the MN DL while the UE moves.
+	// The UE needs nothing: its flows stay on the MN leg.
+	if upfBuffer && !snBridge && !ack.TargetN3iwf {
+		if g.startMnDlHold(ranUe, pduSessionId, holdUpfBuffer) {
+			defer func() {
+				if retErr != nil {
+					g.abortMnDlHold(ranUe, pduSessionId, holdUpfBuffer)
 				}
 			}()
 		}

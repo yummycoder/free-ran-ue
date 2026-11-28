@@ -29,6 +29,18 @@ func TestSnBridgeNotifyTransfer(t *testing.T) {
 			t.Fatalf("cause %d: transfer %s, want %s", c.cause, got, c.want)
 		}
 	}
+	buf, err := buildNotifyTransfer(notifyNotFulf, holdUpfBuffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("upf buffer transfer %s", hex.EncodeToString(buf))
+	if ab, _ := buildNotifyTransfer(notifyFulfill, holdUpfBuffer); hex.EncodeToString(ab) != "400020" {
+		t.Fatalf("upf buffer abort transfer %x, want the plain fulfilled one", ab)
+	}
+	// the SMF (smf sn_bridge_test.go) expects 600028001040 for the UPF buffer
+	if hex.EncodeToString(buf) != "600028001040" {
+		t.Fatalf("upf buffer transfer %x changed", buf)
+	}
 	if msg, err := buildSnBridgeNotify(7, 3, 4, notifyNotFulf); err != nil || len(msg) == 0 {
 		t.Fatalf("notify: %v", err)
 	}
