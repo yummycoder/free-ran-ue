@@ -30,15 +30,16 @@ const (
 	UE_HANDOVER_COMMAND          = "handover command"
 	UE_HANDOVER_ATTACH           = "handover attach"
 	UE_HANDOVER_READY            = "handover ready"
-	UE_SECONDARY_RELEASE         = "secondary release"         // N3IWF master -> UE: the retained gNB secondary is released
-	UE_SWAP_COMPLETE             = "swap complete"             // N3IWF -> UE: role swap to the N3IWF committed at the core
-	UE_SWAP_FAILED               = "swap failed"               // N3IWF -> UE: role swap aborted, revert N1 to the old master
-	UE_SWAP_KEEP_SUFFIX          = " keep"                     // "swap complete keep": committed, the old master stays the secondary
-	UE_SECONDARY_MOVED           = "secondary moved"           // UE -> N3IWF: uplink moved off the gNB secondary
-	UE_SECONDARY_CLOSED          = "secondary closed"          // N3IWF -> UE: gNB secondary released at the core, close it
-	UE_SECONDARY_RESTORE         = "secondary restore"         // N3IWF -> UE: release failed, keep the gNB secondary
-	UE_SECONDARY_DRAIN           = "secondary drain"           // N3IWF -> UE (v2): gNB secondary released at the core; close it on its data-plane end marker
-	UE_DATA_PLANE_END_MARKER     = "free-ran-ue dp end-marker" // gNB -> UE on the data plane: last DL packet of this leg was delivered
+	UE_COND_RECONFIG             = "conditional reconfiguration" // gNB -> UE: CHO notice (RRCReconfiguration with conditionalReconfiguration), see gnb/hohint.go
+	UE_SECONDARY_RELEASE         = "secondary release"           // N3IWF master -> UE: the retained gNB secondary is released
+	UE_SWAP_COMPLETE             = "swap complete"               // N3IWF -> UE: role swap to the N3IWF committed at the core
+	UE_SWAP_FAILED               = "swap failed"                 // N3IWF -> UE: role swap aborted, revert N1 to the old master
+	UE_SWAP_KEEP_SUFFIX          = " keep"                       // "swap complete keep": committed, the old master stays the secondary
+	UE_SECONDARY_MOVED           = "secondary moved"             // UE -> N3IWF: uplink moved off the gNB secondary
+	UE_SECONDARY_CLOSED          = "secondary closed"            // N3IWF -> UE: gNB secondary released at the core, close it
+	UE_SECONDARY_RESTORE         = "secondary restore"           // N3IWF -> UE: release failed, keep the gNB secondary
+	UE_SECONDARY_DRAIN           = "secondary drain"             // N3IWF -> UE (v2): gNB secondary released at the core; close it on its data-plane end marker
+	UE_DATA_PLANE_END_MARKER     = "free-ran-ue dp end-marker"   // gNB -> UE on the data plane: last DL packet of this leg was delivered
 	UE_IMSI_PREFIX               = "imsi-"
 )
 

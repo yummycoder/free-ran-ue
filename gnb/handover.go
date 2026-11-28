@@ -98,6 +98,13 @@ type ueHandoverTarget struct {
 	// (hold End Marker seen or Xn forwarding up), so once the old data plane
 	// is empty the UE may stop waiting for a (dropped) end marker.
 	DpEndAtCommand bool `json:"dpEndAtCommand,omitempty"`
+	// TransportHint (experiment, hohint.go): the UE tells its transport that
+	// the MN path is about to be interrupted (if no CHO notice did already)
+	// and when it is usable again.
+	TransportHint bool `json:"transportHint,omitempty"`
+	// InterruptMs (experiment): emulated radio interruption; the UE waits
+	// this long before it attaches to the target.
+	InterruptMs int `json:"interruptMs,omitempty"`
 }
 
 // pendingHandoverEntry is stored on the target between the Xn handover
@@ -408,6 +415,14 @@ type ConsoleGnbUeHandoverRequest struct {
 	UpfBuffer bool `json:"upfBuffer,omitempty"`
 	// UeMbb: UE make-before-break (see uembb.go).
 	UeMbb bool `json:"ueMbb,omitempty"`
+	// HoHint (experiment, hohint.go): the UE tells its transport (MPQUIC path
+	// status) about the handover.
+	HoHint bool `json:"hoHint,omitempty"`
+	// HoNoticeMs (experiment): send a CHO notice this many ms before the
+	// execution; absent = no notice.
+	HoNoticeMs *int `json:"hoNoticeMs,omitempty"`
+	// UeInterruptMs (experiment): emulated radio interruption at the UE.
+	UeInterruptMs int `json:"ueInterruptMs,omitempty"`
 }
 
 type ConsoleGnbUeHandoverResponse struct {
@@ -467,7 +482,14 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 	if request.TargetN3iwf {
 		ack, err = g.processSwapToN3iwfViaAmf(ranUe, request.PduSessionId, request.ReleaseSecondary)
 	} else {
-		ack, err = g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary, request.SnBridge, request.UpfBuffer, request.UeMbb)
+		hint := hoHintOpts{Hint: request.HoHint, NoticeMs: -1, InterruptMs: request.UeInterruptMs}
+		if request.HoNoticeMs != nil && *request.HoNoticeMs >= 0 {
+			hint.NoticeMs = *request.HoNoticeMs
+		}
+		if hint.InterruptMs < 0 {
+			hint.InterruptMs = 0
+		}
+		ack, err = g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary, request.SnBridge, request.UpfBuffer, request.UeMbb, hint)
 	}
 	if err != nil {
 		g.ApiLog.Errorf("Error process handover: %v", err)
@@ -491,7 +513,7 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 // processMnToSnHandover transfers the UE context to the Xn peer (the current
 // secondary), which performs the path switch and becomes the new master.
 // This gNB keeps serving its leg, now as the secondary.
-func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp string, targetXnPort int, releaseSecondary bool, snBridge bool, upfBuffer bool, ueMbb bool) (ret *XnHandoverAckMsg, retErr error) {
+func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp string, targetXnPort int, releaseSecondary bool, snBridge bool, upfBuffer bool, ueMbb bool, hint hoHintOpts) (ret *XnHandoverAckMsg, retErr error) {
 	if targetXnIp == "" {
 		targetXnIp = g.xnInterface.xnDialIp
 		targetXnPort = g.xnInterface.xnDialPort
@@ -562,6 +584,14 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		g.XnLog.Infof("Handover complete: this gNB is now the secondary for UE %s "+
 			"(UL primary TEID %s, UL DC TEID %s)", hoCtx.Imsi, ack.UlPrimaryTeid, ack.UlDcTeid)
 		return &ack, nil
+	}
+
+	// CHO notice (experiment): the target is prepared; tell the UE now and
+	// execute noticeMs later.
+	if !ack.TargetN3iwf && hint.NoticeMs >= 0 {
+		if err := g.sendHandoverNotice(ranUe, &ack, hint); err != nil {
+			return nil, err
+		}
 	}
 
 	// Deferred (MN->MN') flow: push the re-anchor command to the UE over N1,
@@ -637,6 +667,8 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		SnBridge:       bridged,
 		DpEndMarker:    mbb,
 		DpEndAtCommand: mbb && (holdEm || ranUe.ForwardConn() != nil),
+		TransportHint:  hint.Hint && !ack.TargetN3iwf,
+		InterruptMs:    hint.InterruptMs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal ue handover target: %v", err)

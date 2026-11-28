@@ -97,6 +97,11 @@ type Ue struct {
 	// hoDrain: make-before-break MN handover, the old master's data plane
 	// being read until its end marker (under rwLock).
 	hoDrain *hoDpDrain
+	// hoHintActive: a transport hint "backup" was sent for the handover in
+	// progress (hohint.go).
+	hoHintActive atomic.Bool
+	// hoCommandSeen: a handover command arrived after the last CHO notice.
+	hoCommandSeen atomic.Bool
 	// dpReaders: net.Conn -> *dpReadState of each running data-plane reader.
 	dpReaders sync.Map
 	// swapPending holds the old master's connections between "handover ready"
@@ -774,6 +779,8 @@ func (u *Ue) waitForRanMessage(ctx context.Context, wg *sync.WaitGroup) {
 			case strings.HasPrefix(msg, constant.UE_TUNNEL_UPDATE+" "):
 				payload := strings.TrimSpace(msg[len(constant.UE_TUNNEL_UPDATE):])
 				go u.updateDataPlaneTo([]byte(payload))
+			case strings.HasPrefix(msg, constant.UE_COND_RECONFIG):
+				u.handleCondReconfig([]byte(strings.TrimSpace(msg[len(constant.UE_COND_RECONFIG):])))
 			case strings.HasPrefix(msg, constant.UE_HANDOVER_COMMAND):
 				payload := strings.TrimSpace(msg[len(constant.UE_HANDOVER_COMMAND):])
 				go u.performHandover([]byte(payload))
@@ -1113,6 +1120,8 @@ func (u *Ue) performHandover(payload []byte) {
 		SnBridge       bool   `json:"snBridge"`
 		DpEndMarker    bool   `json:"dpEndMarker"`
 		DpEndAtCommand bool   `json:"dpEndAtCommand"`
+		TransportHint  bool   `json:"transportHint"`
+		InterruptMs    int    `json:"interruptMs"`
 	}
 	if err := json.Unmarshal(payload, &target); err != nil {
 		u.RanLog.Errorf("Error unmarshal handover command: %+v", err)
@@ -1120,9 +1129,27 @@ func (u *Ue) performHandover(payload []byte) {
 	}
 	u.RanLog.Infof("Handover command: re-anchoring to CP %s:%d, DP %s:%d (N3IWF master: %v, keep secondary: %v)",
 		target.CpIp, target.CpPort, target.DpIp, target.DpPort, target.N3iwf, target.KeepSecondary)
+	u.hoCommandSeen.Store(true)
 	if target.N3iwf {
 		u.performSwapToN3iwf(target.CpIp, target.CpPort, target.KeepSecondary)
 		return
+	}
+	// Transport hint (hohint.go): MN path to backup now unless the CHO notice
+	// did it; back to available when the new master's DL is released, or at
+	// once if the handover is abandoned.
+	var hintGate chan struct{}
+	if target.TransportHint {
+		u.sendTransportHint(true, "handover-command")
+		defer func() {
+			if hintGate == nil {
+				u.sendTransportHint(false, "handover-aborted")
+				return
+			}
+			go func(g chan struct{}) {
+				<-g
+				u.sendTransportHint(false, "new-master-dl")
+			}(hintGate)
+		}()
 	}
 
 	// Plain Xn handover (break-before-make): mark handover BEFORE touching the
@@ -1170,6 +1197,13 @@ func (u *Ue) performHandover(payload []byte) {
 			}
 			u.RanLog.Infoln("Detached from source data plane (Xn handover, break-before-make)")
 		}
+	}
+
+	if target.InterruptMs > 0 {
+		// Emulated radio interruption (RACH to the target): no link to the
+		// target yet; uplink stays dropped (handover in progress).
+		u.RanLog.Infof("Emulated radio interruption: %d ms before attaching to the target", target.InterruptMs)
+		time.Sleep(time.Duration(target.InterruptMs) * time.Millisecond)
 	}
 
 	newDp, err := util.UdpDialWithOptionalLocalAddress(target.DpIp, target.DpPort, u.localDataPlaneIp)
@@ -1241,6 +1275,7 @@ func (u *Ue) performHandover(payload []byte) {
 	// resume uplink. The writer now sends through newDp.
 	u.setHandoverInProgress(false)
 	handoverDone = true
+	hintGate = newDlGate
 
 	// The old data plane is closed (break-before-make) or closes at its end
 	// marker (drainOldDp); release the control plane.
