@@ -1104,14 +1104,15 @@ func (u *Ue) isHandoverInProgress() bool {
 
 func (u *Ue) performHandover(payload []byte) {
 	var target struct {
-		CpIp          string `json:"cpIp"`
-		CpPort        int    `json:"cpPort"`
-		DpIp          string `json:"dpIp"`
-		DpPort        int    `json:"dpPort"`
-		N3iwf         bool   `json:"n3iwf"`
-		KeepSecondary bool   `json:"keepSecondary"`
-		SnBridge      bool   `json:"snBridge"`
-		DpEndMarker   bool   `json:"dpEndMarker"`
+		CpIp           string `json:"cpIp"`
+		CpPort         int    `json:"cpPort"`
+		DpIp           string `json:"dpIp"`
+		DpPort         int    `json:"dpPort"`
+		N3iwf          bool   `json:"n3iwf"`
+		KeepSecondary  bool   `json:"keepSecondary"`
+		SnBridge       bool   `json:"snBridge"`
+		DpEndMarker    bool   `json:"dpEndMarker"`
+		DpEndAtCommand bool   `json:"dpEndAtCommand"`
 	}
 	if err := json.Unmarshal(payload, &target); err != nil {
 		u.RanLog.Errorf("Error unmarshal handover command: %+v", err)
@@ -1160,7 +1161,7 @@ func (u *Ue) performHandover(payload []byte) {
 	// break: after the old one is drained; otherwise at once).
 	newDlGate := make(chan struct{})
 	if target.DpEndMarker && oldDp != nil && !fromN3iwf {
-		u.drainOldDp(oldDp, newDlGate)
+		u.drainOldDp(oldDp, newDlGate, target.DpEndAtCommand)
 	} else {
 		close(newDlGate)
 		if oldDp != nil {

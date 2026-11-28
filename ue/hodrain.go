@@ -38,9 +38,12 @@ var closedGate = func() chan struct{} { c := make(chan struct{}); close(c); retu
 // Ue.dpReaders so a drain can tell when the old socket is empty.
 type dpReadState struct{ inReadSince atomic.Int64 }
 
-// hoIdleLimit: UE_HO_IDLE_MS, default 30 ms. The drain also ends when the old
-// reader has waited that long in Read: the backlog is gone (the end marker is
-// a datagram; a full socket can drop it).
+// hoIdleLimit: UE_HO_IDLE_MS, default 30 ms. When the source ends its direct DL
+// at the handover command (dpEndAtCommand), the drain also ends once the old
+// reader has waited that long in Read since the drain started: the backlog is
+// gone (the end marker is a datagram; a full socket can drop it). Without
+// dpEndAtCommand the source may still send direct DL, so only the marker or
+// the drain limit end it.
 func hoIdleLimit() time.Duration {
 	if v, err := strconv.Atoi(os.Getenv("UE_HO_IDLE_MS")); err == nil && v > 0 {
 		return time.Duration(v) * time.Millisecond
@@ -58,9 +61,9 @@ func hoDrainLimit() time.Duration {
 	return 1200 * time.Millisecond
 }
 
-// drainOldDp keeps oldDp open until its end marker (or the drain limit), then
-// closes it and opens newDlGate.
-func (u *Ue) drainOldDp(oldDp net.Conn, newDlGate chan struct{}) {
+// drainOldDp keeps oldDp open until its end marker (or the idle rule, or the
+// drain limit), then closes it and opens newDlGate.
+func (u *Ue) drainOldDp(oldDp net.Conn, newDlGate chan struct{}, endAtCommand bool) {
 	d := &hoDpDrain{conn: oldDp, start: time.Now(), ended: make(chan struct{})}
 	u.rwLock.Lock()
 	// The marker can beat the handover command (UDP data plane vs TCP N1).
@@ -76,7 +79,7 @@ func (u *Ue) drainOldDp(oldDp net.Conn, newDlGate chan struct{}) {
 	u.RanLog.Infoln("Make-before-break: reading the source data plane until its end marker")
 	limit, idle := hoDrainLimit(), hoIdleLimit()
 	var rs *dpReadState
-	if v, ok := u.dpReaders.Load(oldDp); ok {
+	if v, ok := u.dpReaders.Load(oldDp); ok && endAtCommand {
 		rs = v.(*dpReadState)
 	}
 	go func() {
@@ -97,20 +100,29 @@ func (u *Ue) drainOldDp(oldDp net.Conn, newDlGate chan struct{}) {
 				if rs == nil {
 					continue
 				}
-				if t := rs.inReadSince.Load(); t != 0 && time.Since(time.Unix(0, t)) >= idle {
+				t := rs.inReadSince.Load()
+				if t == 0 {
+					continue
+				}
+				if since := time.Unix(0, t); since.Before(d.start) {
+					t = d.start.UnixNano() // waiting since before the command: count from the drain start
+				}
+				if time.Since(time.Unix(0, t)) >= idle {
 					why = "idle " + idle.String()
 					break wait
 				}
 			}
+		}
+		// Close before clearing hoDrain: a repeated marker read in between
+		// still matches the drain instead of looking like an early marker.
+		if err := oldDp.Close(); err != nil {
+			u.RanLog.Warnf("Error close old data plane: %+v", err)
 		}
 		u.rwLock.Lock()
 		if u.hoDrain == d {
 			u.hoDrain = nil
 		}
 		u.rwLock.Unlock()
-		if err := oldDp.Close(); err != nil {
-			u.RanLog.Warnf("Error close old data plane: %+v", err)
-		}
 		close(newDlGate)
 		if why != "" {
 			u.RanLog.Infof("Source data plane drained: %s %v after the handover command; closed", why, time.Since(d.start))

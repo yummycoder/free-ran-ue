@@ -94,6 +94,10 @@ type ueHandoverTarget struct {
 	// end marker after its last direct DL; the UE keeps reading the old data
 	// plane until it, holding the new one's DL, then closes it.
 	DpEndMarker bool `json:"dpEndMarker,omitempty"`
+	// DpEndAtCommand: the source ends its direct DL at the handover command
+	// (hold End Marker seen or Xn forwarding up), so once the old data plane
+	// is empty the UE may stop waiting for a (dropped) end marker.
+	DpEndAtCommand bool `json:"dpEndAtCommand,omitempty"`
 }
 
 // pendingHandoverEntry is stored on the target between the Xn handover
@@ -590,19 +594,6 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 			}()
 		}
 	}
-	targetJson, err := json.Marshal(ueHandoverTarget{
-		CpIp:          ack.TargetCpIp,
-		CpPort:        ack.TargetCpPort,
-		DpIp:          ack.TargetDpIp,
-		DpPort:        ack.TargetDpPort,
-		N3iwf:         ack.TargetN3iwf,
-		KeepSecondary: ack.TargetN3iwf && !releaseSecondary,
-		SnBridge:      bridged,
-		DpEndMarker:   ueMbb && !ack.TargetN3iwf,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("marshal ue handover target: %v", err)
-	}
 	// No Xn data forwarding toward an N3IWF target: the N3IWF's DL already
 	// reaches the UE over its IPsec leg, and the old master keeps serving
 	// its own DL (DC leg) until the release.
@@ -631,6 +622,25 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		}
 	}
 
+	// Built after the forwarding setup: whether the end marker goes out at
+	// the command depends on it. A hold End Marker that came after
+	// startMnDlHold gave up counts too.
+	mbb := ueMbb && !ack.TargetN3iwf
+	holdEm := held || (holdTried && ranUe.endMarkerSeen.Load())
+	targetJson, err := json.Marshal(ueHandoverTarget{
+		CpIp:           ack.TargetCpIp,
+		CpPort:         ack.TargetCpPort,
+		DpIp:           ack.TargetDpIp,
+		DpPort:         ack.TargetDpPort,
+		N3iwf:          ack.TargetN3iwf,
+		KeepSecondary:  ack.TargetN3iwf && !releaseSecondary,
+		SnBridge:       bridged,
+		DpEndMarker:    mbb,
+		DpEndAtCommand: mbb && (holdEm || ranUe.ForwardConn() != nil),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal ue handover target: %v", err)
+	}
 	keepSecondary := ack.TargetN3iwf && !releaseSecondary
 	ranUe.handedOver = !keepSecondary
 	if _, err := ranUe.GetN1Conn().Write(append([]byte(constant.UE_HANDOVER_COMMAND+" "), targetJson...)); err != nil {
@@ -638,9 +648,8 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		return nil, fmt.Errorf("send handover command to UE: %v", err)
 	}
 	g.RanLog.Infof("Sent handover command to UE %s (target %s:%d)", hoCtx.Imsi, ack.TargetCpIp, ack.TargetCpPort)
-	if ueMbb && !ack.TargetN3iwf {
-		// A hold End Marker that came after startMnDlHold gave up counts too.
-		gen := g.armUeDpEndMarker(ranUe, held || (holdTried && ranUe.endMarkerSeen.Load()))
+	if mbb {
+		gen := g.armUeDpEndMarker(ranUe, holdEm)
 		defer func() {
 			if retErr != nil {
 				g.disarmUeDpEndMarker(ranUe, gen)

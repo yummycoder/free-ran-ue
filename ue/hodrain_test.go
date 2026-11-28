@@ -84,7 +84,7 @@ func TestMbbOldBacklogFirst(t *testing.T) {
 				og.Write([]byte(fmt.Sprintf("o%d", i)))
 			}
 			gate := make(chan struct{})
-			u.drainOldDp(oldDp, gate)
+			u.drainOldDp(oldDp, gate, false)
 			go u.readDataPlane(newDp, gate)
 			for i := 0; i < nNew; i++ {
 				ng.Write([]byte(fmt.Sprintf("n%d", i)))
@@ -129,7 +129,7 @@ func TestMbbMarkerBeforeCommand(t *testing.T) {
 	}
 	gate := make(chan struct{})
 	start := time.Now()
-	u.drainOldDp(oldDp, gate)
+	u.drainOldDp(oldDp, gate, false)
 	select {
 	case <-gate:
 		if time.Since(start) > 100*time.Millisecond {
@@ -150,7 +150,7 @@ func TestMbbDrainLimit(t *testing.T) {
 	go u.readDataPlane(oldDp, closedChan())
 	gate := make(chan struct{})
 	start := time.Now()
-	u.drainOldDp(oldDp, gate)
+	u.drainOldDp(oldDp, gate, false)
 	select {
 	case <-gate:
 		if e := time.Since(start); e < 40*time.Millisecond {
@@ -180,7 +180,7 @@ func TestMbbIdleFallback(t *testing.T) {
 	time.Sleep(10 * time.Millisecond) // reader registered
 	gate := make(chan struct{})
 	start := time.Now()
-	u.drainOldDp(oldDp, gate)
+	u.drainOldDp(oldDp, gate, true)
 	go u.readDataPlane(newDp, gate)
 	for i := 0; i < 20; i++ {
 		ng.Write([]byte(fmt.Sprintf("n%d", i)))
@@ -189,5 +189,34 @@ func TestMbbIdleFallback(t *testing.T) {
 	checkOrder(t, got, 100, 20)
 	if e := time.Since(start); e > 500*time.Millisecond {
 		t.Fatalf("idle fallback took %v", e)
+	}
+}
+
+// Without dpEndAtCommand the source may keep sending direct DL with pauses:
+// an idle old socket must not end the drain, only the marker does.
+func TestMbbNoIdleWithoutEndAtCommand(t *testing.T) {
+	t.Setenv("UE_HO_IDLE_MS", "20")
+	u := testUe(t)
+	og, oldDp := udpPair(t)
+	defer og.Close()
+	go u.readDataPlane(oldDp, closedChan())
+	time.Sleep(10 * time.Millisecond)
+	gate := make(chan struct{})
+	u.drainOldDp(oldDp, gate, false)
+	go func() {
+		for i := 0; i < 3; i++ {
+			time.Sleep(60 * time.Millisecond) // pauses longer than the idle limit
+			og.Write([]byte(fmt.Sprintf("o%d", i)))
+		}
+		og.Write([]byte(constant.UE_DATA_PLANE_END_MARKER))
+	}()
+	got := collect(u, 3, 2*time.Second)
+	if len(got) != 3 {
+		t.Fatalf("old DL lost after an idle pause: got %v", got)
+	}
+	select {
+	case <-gate:
+	case <-time.After(time.Second):
+		t.Fatal("gate not opened at the marker")
 	}
 }
