@@ -82,10 +82,13 @@ type RanUe struct {
 	// UE make-before-break (MN handover): dlMtx serialises the direct DL
 	// write to the UE with the in-band data-plane end marker; dlEnded (under
 	// dlMtx) = the end marker was sent, no more direct DL to this UE.
-	// dlEndOnEm: send the end marker when the UPF End Marker arrives.
+	// dlEndGen: generation of the current make-before-break handover (a
+	// stale timer or a disarmed attempt cannot end the DL). dlEndOnEm: the
+	// generation that sends the end marker at the UPF End Marker (0 = none).
 	dlMtx     sync.Mutex
 	dlEnded   bool
-	dlEndOnEm atomic.Bool
+	dlEndGen  atomic.Uint64
+	dlEndOnEm atomic.Uint64
 
 	// lastModCfmUlTeid is the UL TEID carried by the last PDU Session Resource
 	// Modify Confirm (the DC UL TEID after a DC-add indication). Written by the

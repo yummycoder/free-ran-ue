@@ -67,10 +67,11 @@ func checkOrder(t *testing.T, got []string, nOld, nNew int) {
 }
 
 // The old backlog is delivered before any DL of the new data plane, also when
-// new DL arrives first; the old socket closes at the marker.
+// new DL arrives first; the old socket closes at the marker. (The marker read
+// before the command: TestMbbMarkerBeforeCommand.)
 func TestMbbOldBacklogFirst(t *testing.T) {
-	for _, early := range []bool{false, true} {
-		t.Run(fmt.Sprintf("markerBeforeCommand=%v", early), func(t *testing.T) {
+	for _, early := range []bool{false} {
+		t.Run("markerAfterNewDl", func(t *testing.T) {
 			u := testUe(t)
 			og, oldDp := udpPair(t)
 			ng, newDp := udpPair(t)
@@ -82,22 +83,15 @@ func TestMbbOldBacklogFirst(t *testing.T) {
 			for i := 0; i < nOld; i++ {
 				og.Write([]byte(fmt.Sprintf("o%d", i)))
 			}
-			if early {
-				og.Write([]byte(constant.UE_DATA_PLANE_END_MARKER))
-				// wait until the marker is consumed as early (the reader
-				// blocks on readFromRan, so drain nothing yet: it sits in
-				// the socket; the record happens when it is read)
-			}
 			gate := make(chan struct{})
 			u.drainOldDp(oldDp, gate)
 			go u.readDataPlane(newDp, gate)
 			for i := 0; i < nNew; i++ {
 				ng.Write([]byte(fmt.Sprintf("n%d", i)))
 			}
-			if !early {
-				time.Sleep(20 * time.Millisecond)
-				og.Write([]byte(constant.UE_DATA_PLANE_END_MARKER))
-			}
+			_ = early
+			time.Sleep(20 * time.Millisecond)
+			og.Write([]byte(constant.UE_DATA_PLANE_END_MARKER))
 			got := collect(u, nOld+nNew, 2*time.Second)
 			checkOrder(t, got, nOld, nNew)
 			select {

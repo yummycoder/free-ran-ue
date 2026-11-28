@@ -278,8 +278,8 @@ func handleEndMarker(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeidTo
 	}
 	ranUe.endMarkerSeen.Store(true)
 	g.GtpLog.Infof("GTP-U End Marker for UE %s (DL TEID %s)", ranUe.GetMobileIdentityIMSI(), teid)
-	if ranUe.dlEndOnEm.CompareAndSwap(true, false) {
-		g.sendUeDpEndMarker(ranUe, "UPF End Marker")
+	if gen := ranUe.dlEndOnEm.Swap(0); gen != 0 {
+		g.sendUeDpEndMarker(ranUe, gen, "UPF End Marker")
 	}
 }
 

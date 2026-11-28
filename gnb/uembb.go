@@ -20,12 +20,13 @@ import (
 //     UE's DL to the target;
 //   - otherwise, the UPF End Marker after the path switch (handleEndMarker).
 
-// sendUeDpEndMarker ends the direct DL to the UE with the in-band end marker.
-// Called once per handover; safe from any goroutine (see forwardPacketToUe).
-func (g *Gnb) sendUeDpEndMarker(ranUe *RanUe, why string) {
+// sendUeDpEndMarker ends the direct DL to the UE with the in-band end marker,
+// once per handover generation gen; safe from any goroutine (see
+// forwardPacketToUe).
+func (g *Gnb) sendUeDpEndMarker(ranUe *RanUe, gen uint64, why string) {
 	imsi := ranUe.GetMobileIdentityIMSI()
 	ranUe.dlMtx.Lock()
-	if ranUe.dlEnded {
+	if ranUe.dlEnded || ranUe.dlEndGen.Load() != gen {
 		ranUe.dlMtx.Unlock()
 		return
 	}
@@ -46,29 +47,35 @@ func (g *Gnb) sendUeDpEndMarker(ranUe *RanUe, why string) {
 	}
 }
 
-// armUeDpEndMarker is called right after the handover command. holdEm: the
-// UPF End Marker of a DL hold was seen for this handover.
-func (g *Gnb) armUeDpEndMarker(ranUe *RanUe, holdEm bool) {
+// armUeDpEndMarker is called right after the handover command and returns the
+// handover generation. holdEm: the UPF End Marker of a DL hold was seen.
+func (g *Gnb) armUeDpEndMarker(ranUe *RanUe, holdEm bool) uint64 {
+	gen := ranUe.dlEndGen.Add(1)
 	switch {
 	case holdEm:
-		g.sendUeDpEndMarker(ranUe, "after the UPF End Marker of the DL hold")
+		g.sendUeDpEndMarker(ranUe, gen, "after the UPF End Marker of the DL hold")
 	case ranUe.ForwardConn() != nil:
-		g.sendUeDpEndMarker(ranUe, "Xn forwarding took over the DL")
+		g.sendUeDpEndMarker(ranUe, gen, "Xn forwarding took over the DL")
 	default:
-		ranUe.dlEndOnEm.Store(true)
+		ranUe.dlEndOnEm.Store(gen)
 		// No hold and no forwarding: wait for the path-switch End Marker,
-		// bounded; the UE has its own drain limit too.
+		// bounded (the UE's drain limit, UE_HO_DRAIN_MS, is longer).
 		time.AfterFunc(endMarkerWait, func() {
-			if ranUe.dlEndOnEm.CompareAndSwap(true, false) {
-				g.sendUeDpEndMarker(ranUe, "no UPF End Marker within "+endMarkerWait.String())
+			if ranUe.dlEndOnEm.CompareAndSwap(gen, 0) {
+				g.sendUeDpEndMarker(ranUe, gen, "no UPF End Marker within "+endMarkerWait.String())
 			}
 		})
 	}
+	return gen
 }
 
-// disarmUeDpEndMarker restores direct DL after a failed handover.
-func (g *Gnb) disarmUeDpEndMarker(ranUe *RanUe) {
-	ranUe.dlEndOnEm.Store(false)
+// disarmUeDpEndMarker restores direct DL after a failed handover of
+// generation gen.
+func (g *Gnb) disarmUeDpEndMarker(ranUe *RanUe, gen uint64) {
+	if !ranUe.dlEndGen.CompareAndSwap(gen, gen+1) {
+		return // a newer handover owns the state
+	}
+	ranUe.dlEndOnEm.CompareAndSwap(gen, 0)
 	ranUe.dlMtx.Lock()
 	ranUe.dlEnded = false
 	ranUe.dlMtx.Unlock()

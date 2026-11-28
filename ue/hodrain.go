@@ -29,12 +29,14 @@ type hoDpDrain struct {
 
 func (d *hoDpDrain) end() { d.once.Do(func() { close(d.ended) }) }
 
-// hoDrainLimit: UE_HO_DRAIN_MS, default 500 ms.
+// hoDrainLimit: UE_HO_DRAIN_MS, default 1200 ms: longer than the source gNB's
+// own wait for the path-switch End Marker (endMarkerWait, 1 s), after which it
+// sends the data-plane end marker anyway.
 func hoDrainLimit() time.Duration {
 	if v, err := strconv.Atoi(os.Getenv("UE_HO_DRAIN_MS")); err == nil && v > 0 {
 		return time.Duration(v) * time.Millisecond
 	}
-	return 500 * time.Millisecond
+	return 1200 * time.Millisecond
 }
 
 // drainOldDp keeps oldDp open until its end marker (or the drain limit), then

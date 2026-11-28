@@ -578,7 +578,9 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 	// UPF buffer (experiment): the UPF holds the MN DL while the UE moves.
 	// The UE needs nothing: its flows stay on the MN leg.
 	held := bridged
+	holdTried := bridged
 	if upfBuffer && !snBridge && !ack.TargetN3iwf {
+		holdTried = true
 		if g.startMnDlHold(ranUe, pduSessionId, holdUpfBuffer) {
 			held = true
 			defer func() {
@@ -637,10 +639,11 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 	}
 	g.RanLog.Infof("Sent handover command to UE %s (target %s:%d)", hoCtx.Imsi, ack.TargetCpIp, ack.TargetCpPort)
 	if ueMbb && !ack.TargetN3iwf {
-		g.armUeDpEndMarker(ranUe, held)
+		// A hold End Marker that came after startMnDlHold gave up counts too.
+		gen := g.armUeDpEndMarker(ranUe, held || (holdTried && ranUe.endMarkerSeen.Load()))
 		defer func() {
 			if retErr != nil {
-				g.disarmUeDpEndMarker(ranUe)
+				g.disarmUeDpEndMarker(ranUe, gen)
 			}
 		}()
 	}
