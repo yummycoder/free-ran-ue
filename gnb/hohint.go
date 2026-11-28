@@ -64,6 +64,30 @@ type ueCondEventT1 struct {
 
 const condEventT1DurationMs = 1000
 
+// sendUeDpPathSwitched: in-band marker on the UE's (new) data plane after the
+// PathSwitchRequestAcknowledge, so the UE resumes its transport's MN path only
+// when the core really delivers DL here (until then the UPF holds it). Sent
+// at 0, 2 and 5 ms (a datagram can be dropped); the UE uses the first.
+func (g *Gnb) sendUeDpPathSwitched(ranUe *RanUe) {
+	send := func() {
+		addr := ranUe.GetDataPlaneAddress()
+		if addr == nil {
+			return
+		}
+		if _, err := g.ranDataPlaneServer.WriteToUDP([]byte(constant.UE_DATA_PLANE_PATH_SWITCHED), addr); err != nil {
+			g.RanLog.Debugf("dp path-switched marker: %v", err)
+		}
+	}
+	send()
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		send()
+		time.Sleep(3 * time.Millisecond)
+		send()
+	}()
+	g.RanLog.Infof("Sent data-plane path-switched marker to UE %s", ranUe.GetMobileIdentityIMSI())
+}
+
 // sendHandoverNotice sends the CHO notice for the prepared target and waits
 // until its execution time.
 func (g *Gnb) sendHandoverNotice(ranUe *RanUe, ack *XnHandoverAckMsg, opts hoHintOpts) error {

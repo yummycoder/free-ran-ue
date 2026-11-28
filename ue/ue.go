@@ -103,6 +103,9 @@ type Ue struct {
 	hoHintActive bool
 	hoHintGen    uint64
 	hoNoticeGen  uint64
+	// hoSwitch: the handover in progress waits for the target's in-band
+	// path-switched marker on this data plane (hohint.go).
+	hoSwitch *hoSwitchWait
 	// dpReaders: net.Conn -> *dpReadState of each running data-plane reader.
 	dpReaders sync.Map
 	// swapPending holds the old master's connections between "handover ready"
@@ -1138,6 +1141,7 @@ func (u *Ue) performHandover(payload []byte) {
 	// did it; back to available when the new master's DL is released, or at
 	// once if the handover is abandoned.
 	var hintGate chan struct{}
+	var hintSwitch *hoSwitchWait
 	if target.TransportHint {
 		gen := u.commandTransportHint()
 		defer func() {
@@ -1145,10 +1149,18 @@ func (u *Ue) performHandover(payload []byte) {
 				u.endTransportHint(gen, "handover-aborted")
 				return
 			}
-			go func(g chan struct{}) {
+			go func(g chan struct{}, w *hoSwitchWait) {
 				<-g
-				u.endTransportHint(gen, "new-master-dl")
-			}(hintGate)
+				why := "path-switched"
+				if w != nil {
+					select {
+					case <-w.ch:
+					case <-time.After(pathSwitchedTimeout):
+						why = "path-switch-timeout"
+					}
+				}
+				u.endTransportHint(gen, why)
+			}(hintGate, hintSwitch)
 		}()
 	}
 
@@ -1210,6 +1222,12 @@ func (u *Ue) performHandover(payload []byte) {
 	if err != nil {
 		u.RanLog.Errorf("Error dial new ran data plane: %+v", err)
 		return
+	}
+	if target.TransportHint {
+		hintSwitch = &hoSwitchWait{conn: newDp, ch: make(chan struct{})}
+		u.rwLock.Lock()
+		u.hoSwitch = hintSwitch
+		u.rwLock.Unlock()
 	}
 	go u.readDataPlane(newDp, newDlGate)
 

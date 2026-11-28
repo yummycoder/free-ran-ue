@@ -154,7 +154,7 @@ func (u *Ue) readDataPlane(conn net.Conn, gate <-chan struct{}) {
 		}
 		tmp := make([]byte, n)
 		copy(tmp, buffer[:n])
-		if u.dpEndMarker(conn, tmp) {
+		if u.dpEndMarker(conn, tmp) || u.dpPathSwitched(conn, tmp) {
 			continue
 		}
 		if gated {

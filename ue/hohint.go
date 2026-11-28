@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 	"time"
+
+	"github.com/free-ran-ue/free-ran-ue/v2/constant"
 )
 
 // Transport hint (experiment): the UE tells its MPQUIC client that the MN path
@@ -94,6 +97,33 @@ func (u *Ue) writeTransportHint(status, why string) {
 		return
 	}
 	u.RanLog.Infof("Transport hint sent: MN path %s (%s)", status, why)
+}
+
+// hoSwitchWait: the new master's data plane and the channel its in-band
+// path-switched marker closes (gnb/hohint.go sendUeDpPathSwitched).
+type hoSwitchWait struct {
+	conn net.Conn
+	ch   chan struct{}
+	once sync.Once
+}
+
+// pathSwitchedTimeout bounds the wait for the marker (lost datagrams, an old
+// target build).
+const pathSwitchedTimeout = time.Second
+
+// dpPathSwitched handles the marker on a data-plane connection; true if pkt
+// is the marker (it is not delivered).
+func (u *Ue) dpPathSwitched(conn net.Conn, pkt []byte) bool {
+	if string(pkt) != constant.UE_DATA_PLANE_PATH_SWITCHED {
+		return false
+	}
+	u.rwLock.Lock()
+	w := u.hoSwitch
+	u.rwLock.Unlock()
+	if w != nil && w.conn == conn {
+		w.once.Do(func() { close(w.ch) })
+	}
+	return true
 }
 
 // handleCondReconfig: the CHO notice from the source (gnb/hohint.go).

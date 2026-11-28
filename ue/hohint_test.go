@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/free-ran-ue/free-ran-ue/v2/constant"
 )
 
 func hintListener(t *testing.T) *net.UDPConn {
@@ -100,5 +102,34 @@ func TestTransportHintOff(t *testing.T) {
 	g := u.commandTransportHint()
 	if g == 0 || !u.hoHintActive {
 		t.Fatal("state must still track the handover")
+	}
+}
+
+func TestDpPathSwitchedMarker(t *testing.T) {
+	u := testUe(t)
+	g, conn := udpPair(t)
+	defer g.Close()
+	defer conn.Close()
+	_, other := udpPair(t)
+	defer other.Close()
+	w := &hoSwitchWait{conn: conn, ch: make(chan struct{})}
+	u.hoSwitch = w
+	if u.dpPathSwitched(conn, []byte("not a marker")) {
+		t.Fatal("ordinary packet taken as the marker")
+	}
+	if !u.dpPathSwitched(other, []byte(constant.UE_DATA_PLANE_PATH_SWITCHED)) {
+		t.Fatal("marker must be consumed on any data plane")
+	}
+	select {
+	case <-w.ch:
+		t.Fatal("marker on another data plane must not release the wait")
+	default:
+	}
+	u.dpPathSwitched(conn, []byte(constant.UE_DATA_PLANE_PATH_SWITCHED))
+	u.dpPathSwitched(conn, []byte(constant.UE_DATA_PLANE_PATH_SWITCHED)) // repeat: no double close
+	select {
+	case <-w.ch:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("marker on the new data plane must release the wait")
 	}
 }

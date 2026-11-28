@@ -866,6 +866,11 @@ func (g *Gnb) completePendingHandover(imsi string, ranUe *RanUe) error {
 	if len(ack.ulPrimaryTeid) > 0 {
 		ranUe.SetUlTeid(ack.ulPrimaryTeid)
 	}
+	if !entry.ctx.SourceN3iwf && !entry.release {
+		// The core now sends the MN DL here: tell the UE in-band (its
+		// transport may resume the MN path, see hohint.go).
+		g.sendUeDpPathSwitched(ranUe)
+	}
 
 	if entry.ctx.SourceN3iwf {
 		if includeDcExt {
