@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,6 +29,24 @@ type hoDpDrain struct {
 }
 
 func (d *hoDpDrain) end() { d.once.Do(func() { close(d.ended) }) }
+
+// closedGate: no gating (the reader of an established data plane).
+var closedGate = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
+// dpReadState: whether a data-plane reader is waiting in Read (inReadSince,
+// unix ns, 0 while it is handling a packet). Kept for every reader in
+// Ue.dpReaders so a drain can tell when the old socket is empty.
+type dpReadState struct{ inReadSince atomic.Int64 }
+
+// hoIdleLimit: UE_HO_IDLE_MS, default 30 ms. The drain also ends when the old
+// reader has waited that long in Read: the backlog is gone (the end marker is
+// a datagram; a full socket can drop it).
+func hoIdleLimit() time.Duration {
+	if v, err := strconv.Atoi(os.Getenv("UE_HO_IDLE_MS")); err == nil && v > 0 {
+		return time.Duration(v) * time.Millisecond
+	}
+	return 30 * time.Millisecond
+}
 
 // hoDrainLimit: UE_HO_DRAIN_MS, default 1200 ms: longer than the source gNB's
 // own wait for the path-switch End Marker (endMarkerWait, 1 s), after which it
@@ -55,15 +74,34 @@ func (u *Ue) drainOldDp(oldDp net.Conn, newDlGate chan struct{}) {
 		d.end()
 	}
 	u.RanLog.Infoln("Make-before-break: reading the source data plane until its end marker")
-	limit := hoDrainLimit()
+	limit, idle := hoDrainLimit(), hoIdleLimit()
+	var rs *dpReadState
+	if v, ok := u.dpReaders.Load(oldDp); ok {
+		rs = v.(*dpReadState)
+	}
 	go func() {
 		timer := time.NewTimer(limit)
 		defer timer.Stop()
-		marker := true
-		select {
-		case <-d.ended:
-		case <-timer.C:
-			marker = false
+		tick := time.NewTicker(2 * time.Millisecond)
+		defer tick.Stop()
+		why := "end marker"
+	wait:
+		for {
+			select {
+			case <-d.ended:
+				break wait
+			case <-timer.C:
+				why = ""
+				break wait
+			case <-tick.C:
+				if rs == nil {
+					continue
+				}
+				if t := rs.inReadSince.Load(); t != 0 && time.Since(time.Unix(0, t)) >= idle {
+					why = "idle " + idle.String()
+					break wait
+				}
+			}
 		}
 		u.rwLock.Lock()
 		if u.hoDrain == d {
@@ -74,8 +112,8 @@ func (u *Ue) drainOldDp(oldDp net.Conn, newDlGate chan struct{}) {
 			u.RanLog.Warnf("Error close old data plane: %+v", err)
 		}
 		close(newDlGate)
-		if marker {
-			u.RanLog.Infof("Source data plane drained: end marker %v after the handover command; closed", time.Since(d.start))
+		if why != "" {
+			u.RanLog.Infof("Source data plane drained: %s %v after the handover command; closed", why, time.Since(d.start))
 		} else {
 			u.RanLog.Warnf("Source data plane: no end marker within %v; closed anyway", limit)
 		}
@@ -87,14 +125,19 @@ func (u *Ue) drainOldDp(oldDp net.Conn, newDlGate chan struct{}) {
 func (u *Ue) readDataPlane(conn net.Conn, gate <-chan struct{}) {
 	buffer := make([]byte, 4096)
 	gated := true
+	rs := &dpReadState{}
+	u.dpReaders.Store(conn, rs)
+	defer u.dpReaders.Delete(conn)
 	for {
+		rs.inReadSince.Store(time.Now().UnixNano())
 		n, err := conn.Read(buffer)
+		rs.inReadSince.Store(0)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
-				u.TunLog.Debugln("New RAN data plane connection closed")
+				u.TunLog.Debugln("RAN data plane connection closed")
 				return
 			}
-			u.RanLog.Errorf("Error read from new ran data plane: %+v", err)
+			u.RanLog.Errorf("Error read from ran data plane: %+v", err)
 			return
 		}
 		tmp := make([]byte, n)

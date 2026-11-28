@@ -44,8 +44,23 @@ func (g *Gnb) sendUeDpEndMarker(ranUe *RanUe, gen uint64, why string) {
 		g.RanLog.Warnf("UE %s: send data-plane end marker: %v", imsi, err)
 	default:
 		g.RanLog.Infof("UE %s: data-plane end marker sent (%s): last direct DL delivered", imsi, why)
+		// The marker is a datagram: a full UE socket drops it like any DL
+		// packet. Repeat it while that socket drains (duplicates are ignored).
+		for _, d := range dpEndMarkerRepeats {
+			time.AfterFunc(d, func() {
+				ranUe.dlMtx.Lock()
+				defer ranUe.dlMtx.Unlock()
+				if ranUe.dlEnded && ranUe.dlEndGen.Load() == gen {
+					_, _ = g.ranDataPlaneServer.WriteToUDP([]byte(constant.UE_DATA_PLANE_END_MARKER), addr)
+				}
+			})
+		}
 	}
 }
+
+// dpEndMarkerRepeats: when the end marker is sent again after the first one.
+var dpEndMarkerRepeats = []time.Duration{2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond,
+	20 * time.Millisecond, 40 * time.Millisecond}
 
 // armUeDpEndMarker is called right after the handover command and returns the
 // handover generation. holdEm: the UPF End Marker of a DL hold was seen.

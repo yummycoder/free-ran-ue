@@ -97,6 +97,8 @@ type Ue struct {
 	// hoDrain: make-before-break MN handover, the old master's data plane
 	// being read until its end marker (under rwLock).
 	hoDrain *hoDpDrain
+	// dpReaders: net.Conn -> *dpReadState of each running data-plane reader.
+	dpReaders sync.Map
 	// swapPending holds the old master's connections between "handover ready"
 	// from the N3IWF and its "swap complete"/"swap failed" verdict.
 	swapPending *pendingN3iwfSwap
@@ -840,29 +842,9 @@ func (u *Ue) setupTunnelDevice() error {
 
 	// go routing for read data from RAN
 	u.readFromRan = make(chan []byte, 2)
-	go func(conn net.Conn) {
-		buffer := make([]byte, 4096)
-		for {
-			// Read the connection this reader was started for: a role swap
-			// may clear or replace u.ranDataPlaneConn while it is open.
-			n, err := conn.Read(buffer)
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
-					u.TunLog.Debugln("RAN data plane connection closed")
-					return
-				}
-				u.RanLog.Errorf("Error read from ran data plane: %+v", err)
-				return
-			}
-
-			tmp := make([]byte, n)
-			copy(tmp, buffer[:n])
-			if u.dpEndMarker(conn, tmp) {
-				continue
-			}
-			u.readFromRan <- tmp
-		}
-	}(u.ranDataPlaneConn)
+	// Reads the connection it was started for: a role swap may clear or
+	// replace u.ranDataPlaneConn while it is open.
+	go u.readDataPlane(u.ranDataPlaneConn, closedGate)
 	u.TunLog.Debugln("Read from RAN started")
 
 	if u.isNrdcEnabled() {

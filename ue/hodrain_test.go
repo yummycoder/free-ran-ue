@@ -143,6 +143,7 @@ func TestMbbMarkerBeforeCommand(t *testing.T) {
 // No marker: the drain limit closes the old socket and releases the new DL.
 func TestMbbDrainLimit(t *testing.T) {
 	t.Setenv("UE_HO_DRAIN_MS", "50")
+	t.Setenv("UE_HO_IDLE_MS", "10000")
 	u := testUe(t)
 	og, oldDp := udpPair(t)
 	defer og.Close()
@@ -161,3 +162,32 @@ func TestMbbDrainLimit(t *testing.T) {
 }
 
 func closedChan() chan struct{} { c := make(chan struct{}); close(c); return c }
+
+// The marker was dropped (full socket): the drain ends once the old reader
+// has waited UE_HO_IDLE_MS in Read, after the backlog was delivered in order.
+func TestMbbIdleFallback(t *testing.T) {
+	t.Setenv("UE_HO_IDLE_MS", "30")
+	u := testUe(t)
+	og, oldDp := udpPair(t)
+	ng, newDp := udpPair(t)
+	defer og.Close()
+	defer ng.Close()
+	defer newDp.Close()
+	go u.readDataPlane(oldDp, closedChan())
+	for i := 0; i < 100; i++ {
+		og.Write([]byte(fmt.Sprintf("o%d", i)))
+	}
+	time.Sleep(10 * time.Millisecond) // reader registered
+	gate := make(chan struct{})
+	start := time.Now()
+	u.drainOldDp(oldDp, gate)
+	go u.readDataPlane(newDp, gate)
+	for i := 0; i < 20; i++ {
+		ng.Write([]byte(fmt.Sprintf("n%d", i)))
+	}
+	got := collect(u, 120, 2*time.Second)
+	checkOrder(t, got, 100, 20)
+	if e := time.Since(start); e > 500*time.Millisecond {
+		t.Fatalf("idle fallback took %v", e)
+	}
+}

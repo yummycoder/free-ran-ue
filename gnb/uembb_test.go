@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -100,8 +101,8 @@ func TestUeDpEndMarkerOrdering(t *testing.T) {
 		fwdA.Close()
 		srv.Close()
 		ue.Close()
-		if marker != 1 || after != 0 || int64(direct)+forwarded.Load() != total {
-			t.Fatalf("round %d: direct %d forwarded %d marker %d after-marker %d (want %d total, 1 marker, 0 after)",
+		if marker != 1+len(dpEndMarkerRepeats) || after != 0 || int64(direct)+forwarded.Load() != total {
+			t.Fatalf("round %d: direct %d forwarded %d marker %d after-marker %d (want %d total, markers 1+repeats, 0 after)",
 				round, direct, forwarded.Load(), marker, after, total)
 		}
 		if direct > 0 && forwarded.Load() > 0 {
@@ -162,7 +163,9 @@ func (r *mbbRig) recv(wait time.Duration) string {
 			return out
 		}
 		if string(buf[:n]) == constant.UE_DATA_PLANE_END_MARKER {
-			out += "M"
+			if !strings.HasSuffix(out, "M") { // repeats of one marker count once
+				out += "M"
+			}
 		} else {
 			out += "d"
 		}
