@@ -33,20 +33,51 @@ func hoHintAddr() string {
 	return v
 }
 
-// sendTransportHint: backup (true) is sent once per handover; available only
-// after a backup. Safe from any goroutine.
-func (u *Ue) sendTransportHint(backup bool, why string) {
-	if backup {
-		if !u.hoHintActive.CompareAndSwap(false, true) {
-			return
-		}
-	} else if !u.hoHintActive.CompareAndSwap(true, false) {
+// Hint state (under hoHintMtx). hoHintGen numbers the handovers that sent a backup; a resume
+// or an expiry acts only for the current generation, so a stale timer or a
+// late drain goroutine of handover N cannot resume the MN path in the middle
+// of handover N+1. hoNoticeGen: generation of a CHO notice not yet followed by
+// its command (0 = none).
+
+// startTransportHint sends "backup" and opens a new generation.
+func (u *Ue) startTransportHint(why string) uint64 {
+	u.hoHintMtx.Lock()
+	u.hoHintGen++
+	gen := u.hoHintGen
+	u.hoHintActive = true
+	u.hoHintMtx.Unlock()
+	u.writeTransportHint("backup", why)
+	return gen
+}
+
+// endTransportHint sends "available" if gen is still the current generation
+// and its backup has not been ended yet.
+func (u *Ue) endTransportHint(gen uint64, why string) {
+	u.hoHintMtx.Lock()
+	if u.hoHintGen != gen || !u.hoHintActive {
+		u.hoHintMtx.Unlock()
 		return
 	}
-	status := "available"
-	if backup {
-		status = "backup"
+	u.hoHintActive = false
+	u.hoHintMtx.Unlock()
+	u.writeTransportHint("available", why)
+}
+
+// commandTransportHint: at the handover command, adopt the pending notice's
+// generation, or start one (no notice).
+func (u *Ue) commandTransportHint() uint64 {
+	u.hoHintMtx.Lock()
+	g := u.hoNoticeGen
+	u.hoNoticeGen = 0
+	ok := g != 0 && g == u.hoHintGen && u.hoHintActive
+	u.hoHintMtx.Unlock()
+	if ok {
+		return g
 	}
+	return u.startTransportHint("handover-command")
+}
+
+func (u *Ue) writeTransportHint(status, why string) {
 	addr := hoHintAddr()
 	if addr == "" {
 		return
@@ -79,6 +110,7 @@ func (u *Ue) handleCondReconfig(payload []byte) {
 				DurationMs        int   `json:"durationMs"`
 			} `json:"condEventT1"`
 		} `json:"condExecutionCond"`
+		NoticeMs      int  `json:"noticeMs"`
 		TransportHint bool `json:"transportHint"`
 	}
 	// The decoder stops after the first JSON value: tolerate trailing bytes.
@@ -86,19 +118,28 @@ func (u *Ue) handleCondReconfig(payload []byte) {
 		u.RanLog.Errorf("Error unmarshal CHO notice: %+v", err)
 		return
 	}
+	// The execution time relative to the notice's arrival, on the UE's own
+	// clock (t1-Threshold is the gNB's wall clock; kept for the log).
+	inMs := notice.NoticeMs
 	u.RanLog.Infof("CHO notice %d: target %s:%d, execution in %d ms (condEventT1), transport hint %v",
-		notice.CondReconfigId, notice.Target.CpIp, notice.Target.CpPort,
-		notice.Cond.T1.T1ThresholdUnixMs-time.Now().UnixMilli(), notice.TransportHint)
+		notice.CondReconfigId, notice.Target.CpIp, notice.Target.CpPort, inMs, notice.TransportHint)
 	if notice.TransportHint {
-		u.hoCommandSeen.Store(false)
-		u.sendTransportHint(true, "cho-notice")
+		gen := u.startTransportHint("cho-notice")
+		u.hoHintMtx.Lock()
+		u.hoNoticeGen = gen
+		u.hoHintMtx.Unlock()
 		// A notice without a following command (execution cancelled) must not
 		// leave the MN path on backup.
-		wait := time.Until(time.UnixMilli(notice.Cond.T1.T1ThresholdUnixMs)) +
-			time.Duration(notice.Cond.T1.DurationMs)*time.Millisecond
+		wait := time.Duration(inMs+notice.Cond.T1.DurationMs) * time.Millisecond
 		time.AfterFunc(wait, func() {
-			if !u.hoCommandSeen.Load() {
-				u.sendTransportHint(false, "cho-notice-expired")
+			u.hoHintMtx.Lock()
+			pending := u.hoNoticeGen == gen
+			if pending {
+				u.hoNoticeGen = 0
+			}
+			u.hoHintMtx.Unlock()
+			if pending {
+				u.endTransportHint(gen, "cho-notice-expired")
 			}
 		})
 	}

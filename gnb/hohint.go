@@ -45,7 +45,10 @@ type ueCondReconfig struct {
 	CondReconfigId    int                 `json:"condReconfigId"`
 	TargetCell        ueHandoverTarget    `json:"condRRCReconfig"`
 	CondExecutionCond ueCondExecutionCond `json:"condExecutionCond"`
-	TransportHint     bool                `json:"transportHint,omitempty"`
+	// NoticeMs: the same execution time relative to sending, for a receiver
+	// whose clock is not synchronized with the gNB's.
+	NoticeMs      int  `json:"noticeMs"`
+	TransportHint bool `json:"transportHint,omitempty"`
 }
 
 type ueCondExecutionCond struct {
@@ -77,6 +80,7 @@ func (g *Gnb) sendHandoverNotice(ranUe *RanUe, ack *XnHandoverAckMsg, opts hoHin
 			T1ThresholdUnixMs: t1.UnixMilli(),
 			DurationMs:        condEventT1DurationMs,
 		}},
+		NoticeMs:      opts.NoticeMs,
 		TransportHint: opts.Hint,
 	}
 	raw, err := json.Marshal(notice)

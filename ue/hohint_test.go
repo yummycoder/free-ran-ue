@@ -33,42 +33,63 @@ func readHints(l *net.UDPConn, d time.Duration) []string {
 	}
 }
 
-func TestTransportHintOncePerHandover(t *testing.T) {
+func notice(ms, durMs int) []byte {
+	return []byte(fmt.Sprintf(`{"condReconfigId":1,"condRRCReconfig":{"cpIp":"1.2.3.4","cpPort":5},`+
+		`"condExecutionCond":{"condEventT1":{"t1ThresholdUnixMs":1,"durationMs":%d}},"noticeMs":%d,"transportHint":true}`,
+		durMs, ms))
+}
+
+func TestTransportHintGenerations(t *testing.T) {
 	l := hintListener(t)
 	u := testUe(t)
-	u.sendTransportHint(false, "x") // available without backup: nothing
-	u.sendTransportHint(true, "a")  // backup
-	u.sendTransportHint(true, "b")  // duplicate: nothing
-	u.sendTransportHint(false, "c") // available
-	u.sendTransportHint(false, "d") // duplicate: nothing
+	g1 := u.commandTransportHint()  // handover 1 without notice: backup
+	u.endTransportHint(g1, "a")     // available
+	u.endTransportHint(g1, "b")     // already ended: nothing
+	g2 := u.commandTransportHint()  // handover 2: backup
+	u.endTransportHint(g1, "stale") // handover 1's late resume: nothing
+	u.endTransportHint(g2, "c")     // available
 	got := readHints(l, 100*time.Millisecond)
-	if fmt.Sprint(got) != "[backup:a available:c]" {
-		t.Fatalf("got %v", got)
+	want := "[backup:handover-command available:a backup:handover-command available:c]"
+	if fmt.Sprint(got) != want {
+		t.Fatalf("got %v want %v", got, want)
 	}
 }
 
 func TestCondReconfigNoticeAndExpiry(t *testing.T) {
 	l := hintListener(t)
 	u := testUe(t)
-	t1 := time.Now().Add(20 * time.Millisecond).UnixMilli()
 	// trailing bytes after the JSON value are tolerated
-	u.handleCondReconfig([]byte(fmt.Sprintf(`{"condReconfigId":1,"condRRCReconfig":{"cpIp":"1.2.3.4","cpPort":5},`+
-		`"condExecutionCond":{"condEventT1":{"t1ThresholdUnixMs":%d,"durationMs":30}},"transportHint":true} junk`, t1)))
-	// no handover command follows: the hint expires after t1 + duration
+	u.handleCondReconfig(append(notice(20, 30), []byte(" junk")...))
+	// no handover command follows: the hint expires after noticeMs + duration
 	got := readHints(l, 300*time.Millisecond)
 	if fmt.Sprint(got) != "[backup:cho-notice available:cho-notice-expired]" {
 		t.Fatalf("got %v", got)
 	}
 }
 
-func TestCondReconfigCommandCancelsExpiry(t *testing.T) {
+func TestCondReconfigCommandAdoptsNotice(t *testing.T) {
 	l := hintListener(t)
 	u := testUe(t)
-	t1 := time.Now().Add(10 * time.Millisecond).UnixMilli()
-	u.handleCondReconfig([]byte(fmt.Sprintf(`{"condExecutionCond":{"condEventT1":{"t1ThresholdUnixMs":%d,"durationMs":10}},"transportHint":true}`, t1)))
-	u.hoCommandSeen.Store(true) // what performHandover does at the command
+	u.handleCondReconfig(notice(10, 10))
+	g := u.commandTransportHint() // adopts the notice's generation: no second backup, no expiry
+	time.Sleep(60 * time.Millisecond)
+	u.endTransportHint(g, "done")
 	got := readHints(l, 200*time.Millisecond)
-	if fmt.Sprint(got) != "[backup:cho-notice]" {
+	if fmt.Sprint(got) != "[backup:cho-notice available:done]" {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestStaleNoticeExpiryDoesNotEndNextHandover(t *testing.T) {
+	l := hintListener(t)
+	u := testUe(t)
+	u.handleCondReconfig(notice(10, 20)) // notice 1, expires at ~30 ms
+	g1 := u.commandTransportHint()
+	u.endTransportHint(g1, "ho1-done")
+	u.handleCondReconfig(notice(500, 500)) // notice 2 before notice 1's timer fires
+	time.Sleep(80 * time.Millisecond)      // notice 1's timer has fired: must do nothing
+	got := readHints(l, 100*time.Millisecond)
+	if fmt.Sprint(got) != "[backup:cho-notice available:ho1-done backup:cho-notice]" {
 		t.Fatalf("got %v", got)
 	}
 }
@@ -76,8 +97,8 @@ func TestCondReconfigCommandCancelsExpiry(t *testing.T) {
 func TestTransportHintOff(t *testing.T) {
 	t.Setenv("UE_HO_HINT_ADDR", "off")
 	u := testUe(t)
-	u.sendTransportHint(true, "a")
-	if !u.hoHintActive.Load() {
+	g := u.commandTransportHint()
+	if g == 0 || !u.hoHintActive {
 		t.Fatal("state must still track the handover")
 	}
 }

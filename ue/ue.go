@@ -99,9 +99,10 @@ type Ue struct {
 	hoDrain *hoDpDrain
 	// hoHintActive: a transport hint "backup" was sent for the handover in
 	// progress (hohint.go).
-	hoHintActive atomic.Bool
-	// hoCommandSeen: a handover command arrived after the last CHO notice.
-	hoCommandSeen atomic.Bool
+	hoHintMtx    sync.Mutex
+	hoHintActive bool
+	hoHintGen    uint64
+	hoNoticeGen  uint64
 	// dpReaders: net.Conn -> *dpReadState of each running data-plane reader.
 	dpReaders sync.Map
 	// swapPending holds the old master's connections between "handover ready"
@@ -1129,7 +1130,6 @@ func (u *Ue) performHandover(payload []byte) {
 	}
 	u.RanLog.Infof("Handover command: re-anchoring to CP %s:%d, DP %s:%d (N3IWF master: %v, keep secondary: %v)",
 		target.CpIp, target.CpPort, target.DpIp, target.DpPort, target.N3iwf, target.KeepSecondary)
-	u.hoCommandSeen.Store(true)
 	if target.N3iwf {
 		u.performSwapToN3iwf(target.CpIp, target.CpPort, target.KeepSecondary)
 		return
@@ -1139,15 +1139,15 @@ func (u *Ue) performHandover(payload []byte) {
 	// once if the handover is abandoned.
 	var hintGate chan struct{}
 	if target.TransportHint {
-		u.sendTransportHint(true, "handover-command")
+		gen := u.commandTransportHint()
 		defer func() {
 			if hintGate == nil {
-				u.sendTransportHint(false, "handover-aborted")
+				u.endTransportHint(gen, "handover-aborted")
 				return
 			}
 			go func(g chan struct{}) {
 				<-g
-				u.sendTransportHint(false, "new-master-dl")
+				u.endTransportHint(gen, "new-master-dl")
 			}(hintGate)
 		}()
 	}
