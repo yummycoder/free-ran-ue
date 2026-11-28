@@ -90,6 +90,10 @@ type ueHandoverTarget struct {
 	// SnBridge: the MN DL rides the SN leg during this handover; the UE moves
 	// its MN uplink to the SN leg until the target is ready.
 	SnBridge bool `json:"snBridge,omitempty"`
+	// DpEndMarker: make-before-break. The source sends an in-band data-plane
+	// end marker after its last direct DL; the UE keeps reading the old data
+	// plane until it, holding the new one's DL, then closes it.
+	DpEndMarker bool `json:"dpEndMarker,omitempty"`
 }
 
 // pendingHandoverEntry is stored on the target between the Xn handover
@@ -398,6 +402,8 @@ type ConsoleGnbUeHandoverRequest struct {
 	// UpfBuffer (experiment): hold the MN DL at the UPF during a gNB->gNB MN
 	// handover; it drains to the target after the PathSwitch.
 	UpfBuffer bool `json:"upfBuffer,omitempty"`
+	// UeMbb: UE make-before-break (see uembb.go).
+	UeMbb bool `json:"ueMbb,omitempty"`
 }
 
 type ConsoleGnbUeHandoverResponse struct {
@@ -457,7 +463,7 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 	if request.TargetN3iwf {
 		ack, err = g.processSwapToN3iwfViaAmf(ranUe, request.PduSessionId, request.ReleaseSecondary)
 	} else {
-		ack, err = g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary, request.SnBridge, request.UpfBuffer)
+		ack, err = g.processMnToSnHandover(ranUe, request.PduSessionId, targetXnIp, targetXnPort, request.ReleaseSecondary, request.SnBridge, request.UpfBuffer, request.UeMbb)
 	}
 	if err != nil {
 		g.ApiLog.Errorf("Error process handover: %v", err)
@@ -481,7 +487,7 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 // processMnToSnHandover transfers the UE context to the Xn peer (the current
 // secondary), which performs the path switch and becomes the new master.
 // This gNB keeps serving its leg, now as the secondary.
-func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp string, targetXnPort int, releaseSecondary bool, snBridge bool, upfBuffer bool) (ret *XnHandoverAckMsg, retErr error) {
+func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp string, targetXnPort int, releaseSecondary bool, snBridge bool, upfBuffer bool, ueMbb bool) (ret *XnHandoverAckMsg, retErr error) {
 	if targetXnIp == "" {
 		targetXnIp = g.xnInterface.xnDialIp
 		targetXnPort = g.xnInterface.xnDialPort
@@ -571,8 +577,10 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 	}
 	// UPF buffer (experiment): the UPF holds the MN DL while the UE moves.
 	// The UE needs nothing: its flows stay on the MN leg.
+	held := bridged
 	if upfBuffer && !snBridge && !ack.TargetN3iwf {
 		if g.startMnDlHold(ranUe, pduSessionId, holdUpfBuffer) {
+			held = true
 			defer func() {
 				if retErr != nil {
 					g.abortMnDlHold(ranUe, pduSessionId, holdUpfBuffer)
@@ -588,6 +596,7 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		N3iwf:         ack.TargetN3iwf,
 		KeepSecondary: ack.TargetN3iwf && !releaseSecondary,
 		SnBridge:      bridged,
+		DpEndMarker:   ueMbb && !ack.TargetN3iwf,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal ue handover target: %v", err)
@@ -627,6 +636,14 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		return nil, fmt.Errorf("send handover command to UE: %v", err)
 	}
 	g.RanLog.Infof("Sent handover command to UE %s (target %s:%d)", hoCtx.Imsi, ack.TargetCpIp, ack.TargetCpPort)
+	if ueMbb && !ack.TargetN3iwf {
+		g.armUeDpEndMarker(ranUe, held)
+		defer func() {
+			if retErr != nil {
+				g.disarmUeDpEndMarker(ranUe)
+			}
+		}()
+	}
 
 	if err := xnConn.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
 		return nil, fmt.Errorf("set read deadline: %v", err)

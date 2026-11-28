@@ -79,6 +79,14 @@ type RanUe struct {
 	// releasing: a graceful secondary release is running.
 	releasing atomic.Bool
 
+	// UE make-before-break (MN handover): dlMtx serialises the direct DL
+	// write to the UE with the in-band data-plane end marker; dlEnded (under
+	// dlMtx) = the end marker was sent, no more direct DL to this UE.
+	// dlEndOnEm: send the end marker when the UPF End Marker arrives.
+	dlMtx     sync.Mutex
+	dlEnded   bool
+	dlEndOnEm atomic.Bool
+
 	// lastModCfmUlTeid is the UL TEID carried by the last PDU Session Resource
 	// Modify Confirm (the DC UL TEID after a DC-add indication). Written by the
 	// NGAP dispatcher before it signals pduSessionModifyIndicationCompleteChan.

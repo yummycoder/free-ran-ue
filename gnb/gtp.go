@@ -166,7 +166,17 @@ func forwardPacketToUe(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeid
 	switch u := ue.(type) {
 	case *RanUe:
 		gnbLogger.GtpLog.Debugf("Loaded UE %s for DL TEID: %s", u.GetMobileIdentityIMSI(), teid)
-		if fwd := u.ForwardConn(); fwd != nil {
+		// The forwarding check and the direct write run under dlMtx, so a
+		// direct DL packet is either written before the UE's in-band end
+		// marker (sendUeDpEndMarker) or sees the forwarding conn after it.
+		u.dlMtx.Lock()
+		fwd := u.ForwardConn()
+		if fwd != nil || u.dlEnded {
+			u.dlMtx.Unlock()
+			if fwd == nil {
+				gnbLogger.GtpLog.Debugf("RAN UE %s left (data-plane end marker sent), dropping DL", u.GetMobileIdentityIMSI())
+				return
+			}
 			frame := NewTypedXnPdu(XnTypeForward, u.GetMobileIdentityIMSI(), payload)
 			if wErr := writeFramedXnPdu(fwd, frame); wErr != nil {
 				gnbLogger.GtpLog.Warnf("Error forwarding DL to target: %v", wErr)
@@ -176,10 +186,12 @@ func forwardPacketToUe(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeid
 		}
 		dataPlaneAddress := u.GetDataPlaneAddress()
 		if dataPlaneAddress == nil {
+			u.dlMtx.Unlock()
 			gnbLogger.GtpLog.Warnf("RAN UE %s data plane address not set yet, dropping packet", u.GetMobileIdentityIMSI())
 			return
 		}
 		n, err := ranDataPlaneServer.WriteToUDP(payload, dataPlaneAddress)
+		u.dlMtx.Unlock()
 		if err != nil {
 			gnbLogger.GtpLog.Warnf("Error writing GTP packet to RAN UE: %v", err)
 			return

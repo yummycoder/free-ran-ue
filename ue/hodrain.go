@@ -1,0 +1,110 @@
+package ue
+
+import (
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// Make-before-break for the MN handover (gNB -> gNB), see gnb/uembb.go.
+//
+// At the handover command the UE keeps its old data plane open. The reader of
+// that connection keeps delivering its backlog to readFromRan; the source gNB
+// ends it with the in-band data-plane end marker after its last direct DL.
+// The reader handles the marker after every packet before it, so when it
+// arrives the whole backlog is in readFromRan: the old connection is closed
+// and the new data plane's DL (held until then) is released. A drain limit
+// bounds the wait when no marker comes.
+
+type hoDpDrain struct {
+	conn  net.Conn
+	start time.Time
+	once  sync.Once
+	ended chan struct{}
+}
+
+func (d *hoDpDrain) end() { d.once.Do(func() { close(d.ended) }) }
+
+// hoDrainLimit: UE_HO_DRAIN_MS, default 500 ms.
+func hoDrainLimit() time.Duration {
+	if v, err := strconv.Atoi(os.Getenv("UE_HO_DRAIN_MS")); err == nil && v > 0 {
+		return time.Duration(v) * time.Millisecond
+	}
+	return 500 * time.Millisecond
+}
+
+// drainOldDp keeps oldDp open until its end marker (or the drain limit), then
+// closes it and opens newDlGate.
+func (u *Ue) drainOldDp(oldDp net.Conn, newDlGate chan struct{}) {
+	d := &hoDpDrain{conn: oldDp, start: time.Now(), ended: make(chan struct{})}
+	u.rwLock.Lock()
+	// The marker can beat the handover command (UDP data plane vs TCP N1).
+	early := u.earlyDpEndConn == oldDp && time.Since(u.earlyDpEnd) < 2*time.Second
+	if u.earlyDpEndConn == oldDp {
+		u.earlyDpEnd, u.earlyDpEndConn = time.Time{}, nil
+	}
+	u.hoDrain = d
+	u.rwLock.Unlock()
+	if early {
+		d.end()
+	}
+	u.RanLog.Infoln("Make-before-break: reading the source data plane until its end marker")
+	limit := hoDrainLimit()
+	go func() {
+		timer := time.NewTimer(limit)
+		defer timer.Stop()
+		marker := true
+		select {
+		case <-d.ended:
+		case <-timer.C:
+			marker = false
+		}
+		u.rwLock.Lock()
+		if u.hoDrain == d {
+			u.hoDrain = nil
+		}
+		u.rwLock.Unlock()
+		if err := oldDp.Close(); err != nil {
+			u.RanLog.Warnf("Error close old data plane: %+v", err)
+		}
+		close(newDlGate)
+		if marker {
+			u.RanLog.Infof("Source data plane drained: end marker %v after the handover command; closed", time.Since(d.start))
+		} else {
+			u.RanLog.Warnf("Source data plane: no end marker within %v; closed anyway", limit)
+		}
+	}()
+}
+
+// readDataPlane is the reader of a new master's data plane: DL goes to
+// readFromRan once gate is closed (the packets before it wait in the socket).
+func (u *Ue) readDataPlane(conn net.Conn, gate <-chan struct{}) {
+	buffer := make([]byte, 4096)
+	gated := true
+	for {
+		n, err := conn.Read(buffer)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+				u.TunLog.Debugln("New RAN data plane connection closed")
+				return
+			}
+			u.RanLog.Errorf("Error read from new ran data plane: %+v", err)
+			return
+		}
+		tmp := make([]byte, n)
+		copy(tmp, buffer[:n])
+		if u.dpEndMarker(conn, tmp) {
+			continue
+		}
+		if gated {
+			// The rest of the old backlog goes first.
+			<-gate
+			gated = false
+		}
+		u.readFromRan <- tmp
+	}
+}

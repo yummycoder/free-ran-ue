@@ -94,6 +94,9 @@ type Ue struct {
 	// N3IWF's "handover ready"); applied at the swap verdict if recent.
 	earlyDpEnd     time.Time
 	earlyDpEndConn net.Conn
+	// hoDrain: make-before-break MN handover, the old master's data plane
+	// being read until its end marker (under rwLock).
+	hoDrain *hoDpDrain
 	// swapPending holds the old master's connections between "handover ready"
 	// from the N3IWF and its "swap complete"/"swap failed" verdict.
 	swapPending *pendingN3iwfSwap
@@ -1126,6 +1129,7 @@ func (u *Ue) performHandover(payload []byte) {
 		N3iwf         bool   `json:"n3iwf"`
 		KeepSecondary bool   `json:"keepSecondary"`
 		SnBridge      bool   `json:"snBridge"`
+		DpEndMarker   bool   `json:"dpEndMarker"`
 	}
 	if err := json.Unmarshal(payload, &target); err != nil {
 		u.RanLog.Errorf("Error unmarshal handover command: %+v", err)
@@ -1170,11 +1174,19 @@ func (u *Ue) performHandover(payload []byte) {
 	oldDp := u.ranDataPlaneConn
 	fromN3iwf := u.masterIsN3iwf
 	u.rwLock.Unlock()
-	if oldDp != nil {
-		if err := oldDp.Close(); err != nil {
-			u.RanLog.Warnf("Error detaching old data plane: %+v", err)
+	// newDlGate: closed when the new data plane may deliver DL (make-before-
+	// break: after the old one is drained; otherwise at once).
+	newDlGate := make(chan struct{})
+	if target.DpEndMarker && oldDp != nil && !fromN3iwf {
+		u.drainOldDp(oldDp, newDlGate)
+	} else {
+		close(newDlGate)
+		if oldDp != nil {
+			if err := oldDp.Close(); err != nil {
+				u.RanLog.Warnf("Error detaching old data plane: %+v", err)
+			}
+			u.RanLog.Infoln("Detached from source data plane (Xn handover, break-before-make)")
 		}
-		u.RanLog.Infoln("Detached from source data plane (Xn handover, break-before-make)")
 	}
 
 	newDp, err := util.UdpDialWithOptionalLocalAddress(target.DpIp, target.DpPort, u.localDataPlaneIp)
@@ -1182,26 +1194,7 @@ func (u *Ue) performHandover(payload []byte) {
 		u.RanLog.Errorf("Error dial new ran data plane: %+v", err)
 		return
 	}
-	go func() {
-		buffer := make([]byte, 4096)
-		for {
-			n, err := newDp.Read(buffer)
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
-					u.TunLog.Debugln("New RAN data plane connection closed")
-					return
-				}
-				u.RanLog.Errorf("Error read from new ran data plane: %+v", err)
-				return
-			}
-			tmp := make([]byte, n)
-			copy(tmp, buffer[:n])
-			if u.dpEndMarker(newDp, tmp) {
-				continue
-			}
-			u.readFromRan <- tmp
-		}
-	}()
+	go u.readDataPlane(newDp, newDlGate)
 
 	newCp, err := util.TcpDialWithOptionalLocalAddress(target.CpIp, target.CpPort, "")
 	if err != nil {
@@ -1266,7 +1259,8 @@ func (u *Ue) performHandover(payload []byte) {
 	u.setHandoverInProgress(false)
 	handoverDone = true
 
-	// old data plane already closed at detach; release the control plane.
+	// The old data plane is closed (break-before-make) or closes at its end
+	// marker (drainOldDp); release the control plane.
 	if err := oldCp.Close(); err != nil {
 		u.RanLog.Warnf("Error close old control plane: %+v", err)
 	}
@@ -1510,6 +1504,10 @@ func (u *Ue) dpEndMarker(conn net.Conn, pkt []byte) bool {
 					time.Since(since))
 			}
 		}()
+	case u.hoDrain != nil && conn != nil && conn == u.hoDrain.conn:
+		d := u.hoDrain
+		u.rwLock.Unlock()
+		d.end()
 	case u.swapPending != nil && conn != nil && conn == u.swapPending.oldDp:
 		u.swapPending.dpEnded.Store(true)
 		u.rwLock.Unlock()

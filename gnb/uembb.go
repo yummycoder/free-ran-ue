@@ -1,0 +1,75 @@
+package gnb
+
+import (
+	"time"
+
+	"github.com/free-ran-ue/free-ran-ue/v2/constant"
+)
+
+// UE make-before-break for the MN handover (gNB -> gNB).
+//
+// The UE keeps its old data plane open after the handover command and reads
+// it until this gNB's in-band data-plane end marker, which follows the last DL
+// packet this gNB writes to the UE directly. Until then the UE holds the DL of
+// the new data plane, so the old backlog is delivered first and in order.
+//
+// Direct DL to the UE ends at the first of:
+//   - the UPF End Marker of a DL hold (UPF buffer / SN bridge), already seen
+//     before the handover command: the UPF sends nothing more to this gNB;
+//   - the start of Xn data forwarding: from then on the N3 reader relays this
+//     UE's DL to the target;
+//   - otherwise, the UPF End Marker after the path switch (handleEndMarker).
+
+// sendUeDpEndMarker ends the direct DL to the UE with the in-band end marker.
+// Called once per handover; safe from any goroutine (see forwardPacketToUe).
+func (g *Gnb) sendUeDpEndMarker(ranUe *RanUe, why string) {
+	imsi := ranUe.GetMobileIdentityIMSI()
+	ranUe.dlMtx.Lock()
+	if ranUe.dlEnded {
+		ranUe.dlMtx.Unlock()
+		return
+	}
+	ranUe.dlEnded = true
+	addr := ranUe.GetDataPlaneAddress()
+	var err error
+	if addr != nil && g.ranDataPlaneServer != nil {
+		_, err = g.ranDataPlaneServer.WriteToUDP([]byte(constant.UE_DATA_PLANE_END_MARKER), addr)
+	}
+	ranUe.dlMtx.Unlock()
+	switch {
+	case addr == nil:
+		g.RanLog.Warnf("UE %s: no data-plane address for the end marker", imsi)
+	case err != nil:
+		g.RanLog.Warnf("UE %s: send data-plane end marker: %v", imsi, err)
+	default:
+		g.RanLog.Infof("UE %s: data-plane end marker sent (%s): last direct DL delivered", imsi, why)
+	}
+}
+
+// armUeDpEndMarker is called right after the handover command. holdEm: the
+// UPF End Marker of a DL hold was seen for this handover.
+func (g *Gnb) armUeDpEndMarker(ranUe *RanUe, holdEm bool) {
+	switch {
+	case holdEm:
+		g.sendUeDpEndMarker(ranUe, "after the UPF End Marker of the DL hold")
+	case ranUe.ForwardConn() != nil:
+		g.sendUeDpEndMarker(ranUe, "Xn forwarding took over the DL")
+	default:
+		ranUe.dlEndOnEm.Store(true)
+		// No hold and no forwarding: wait for the path-switch End Marker,
+		// bounded; the UE has its own drain limit too.
+		time.AfterFunc(endMarkerWait, func() {
+			if ranUe.dlEndOnEm.CompareAndSwap(true, false) {
+				g.sendUeDpEndMarker(ranUe, "no UPF End Marker within "+endMarkerWait.String())
+			}
+		})
+	}
+}
+
+// disarmUeDpEndMarker restores direct DL after a failed handover.
+func (g *Gnb) disarmUeDpEndMarker(ranUe *RanUe) {
+	ranUe.dlEndOnEm.Store(false)
+	ranUe.dlMtx.Lock()
+	ranUe.dlEnded = false
+	ranUe.dlMtx.Unlock()
+}
