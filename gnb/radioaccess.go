@@ -31,10 +31,10 @@ type ueReconfWithSync struct {
 	PrachPeriodMs int `json:"prachPeriodMs"`
 	// PrachOffsetMs: position of the PRACH occasions in the frame (the
 	// subframe of prach-ConfigurationIndex; 9 for the common FR1 indices).
-	PrachOffsetMs int `json:"prachOffsetMs"`
+	PrachOffsetMs *int `json:"prachOffsetMs,omitempty"`
 	// CellPhaseMs: the target cell's frame timing against unix time (set by
-	// the source per target cell when 0).
-	CellPhaseMs float64 `json:"cellPhaseMs"`
+	// the source per target cell when absent).
+	CellPhaseMs *float64 `json:"cellPhaseMs,omitempty"`
 	// ProcMs: T_processing, UE RRC processing of the command (38.133: <= 20).
 	ProcMs int `json:"procMs"`
 	// MarginMs: T_margin, SSB post-processing (38.133: <= 2).
@@ -65,7 +65,10 @@ func (r ueReconfWithSync) withDefaults() ueReconfWithSync {
 	}
 	def(&r.SsbPeriodMs, 20)
 	def(&r.PrachPeriodMs, 10)
-	def(&r.PrachOffsetMs, 9)
+	if r.PrachOffsetMs == nil || *r.PrachOffsetMs < 0 {
+		nine := 9
+		r.PrachOffsetMs = &nine
+	}
 	def(&r.RaRespWindowMs, 10)
 	def(&r.PreambleTransMax, 10)
 	if r.ProcMs < 0 {
@@ -87,10 +90,11 @@ func (r *ueReconfWithSync) forCell(cpIp string, cpPort int) *ueReconfWithSync {
 		return nil
 	}
 	c := r.withDefaults()
-	if c.CellPhaseMs == 0 {
+	if c.CellPhaseMs == nil {
 		h := fnv.New32a()
 		_, _ = fmt.Fprintf(h, "%s:%d", cpIp, cpPort)
-		c.CellPhaseMs = float64(h.Sum32()%uint32(2*c.SsbPeriodMs)) / 2
+		ph := float64(h.Sum32()%uint32(2*c.SsbPeriodMs)) / 2
+		c.CellPhaseMs = &ph
 	}
 	return &c
 }
