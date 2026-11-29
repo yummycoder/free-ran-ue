@@ -1114,6 +1114,7 @@ func (u *Ue) isHandoverInProgress() bool {
 }
 
 func (u *Ue) performHandover(payload []byte) {
+	execStart := time.Now() // start of the execution: the emulated radio access counts from here
 	var target struct {
 		CpIp           string `json:"cpIp"`
 		CpPort         int    `json:"cpPort"`
@@ -1126,6 +1127,8 @@ func (u *Ue) performHandover(payload []byte) {
 		DpEndAtCommand bool   `json:"dpEndAtCommand"`
 		TransportHint  bool   `json:"transportHint"`
 		InterruptMs    int    `json:"interruptMs"`
+		// ReconfWithSync: emulated access to the target (radioaccess.go)
+		ReconfWithSync *reconfWithSync `json:"reconfigurationWithSync"`
 	}
 	if err := json.Unmarshal(payload, &target); err != nil {
 		u.RanLog.Errorf("Error unmarshal handover command: %+v", err)
@@ -1211,7 +1214,11 @@ func (u *Ue) performHandover(payload []byte) {
 		}
 	}
 
-	if target.InterruptMs > 0 {
+	if target.ReconfWithSync != nil {
+		// Emulated Uu access to the target (SSB sync, PRACH, RAR, Msg3): no
+		// link to the target until it completes; uplink stays dropped.
+		u.emulateRadioAccess(*target.ReconfWithSync, execStart)
+	} else if target.InterruptMs > 0 {
 		// Emulated radio interruption (RACH to the target): no link to the
 		// target yet; uplink stays dropped (handover in progress).
 		u.RanLog.Infof("Emulated radio interruption: %d ms before attaching to the target", target.InterruptMs)

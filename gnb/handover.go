@@ -105,6 +105,9 @@ type ueHandoverTarget struct {
 	// InterruptMs (experiment): emulated radio interruption; the UE waits
 	// this long before it attaches to the target.
 	InterruptMs int `json:"interruptMs,omitempty"`
+	// ReconfWithSync (experiment, radioaccess.go): the target cell's sync and
+	// random access parameters; the UE emulates the Uu access with them.
+	ReconfWithSync *ueReconfWithSync `json:"reconfigurationWithSync,omitempty"`
 }
 
 // pendingHandoverEntry is stored on the target between the Xn handover
@@ -423,6 +426,10 @@ type ConsoleGnbUeHandoverRequest struct {
 	HoNoticeMs *int `json:"hoNoticeMs,omitempty"`
 	// UeInterruptMs (experiment): emulated radio interruption at the UE.
 	UeInterruptMs int `json:"ueInterruptMs,omitempty"`
+	// UeReconfWithSync (experiment, radioaccess.go): emulate the UE's access
+	// to the target cell (SSB sync, PRACH occasions, RAR) instead of a fixed
+	// interruption.
+	UeReconfWithSync *ueReconfWithSync `json:"ueReconfWithSync,omitempty"`
 }
 
 type ConsoleGnbUeHandoverResponse struct {
@@ -482,7 +489,7 @@ func (g *Gnb) handleConsoleGnbUeHandover(c *gin.Context) {
 	if request.TargetN3iwf {
 		ack, err = g.processSwapToN3iwfViaAmf(ranUe, request.PduSessionId, request.ReleaseSecondary)
 	} else {
-		hint := hoHintOpts{Hint: request.HoHint, NoticeMs: -1, InterruptMs: request.UeInterruptMs}
+		hint := hoHintOpts{Hint: request.HoHint, NoticeMs: -1, InterruptMs: request.UeInterruptMs, Radio: request.UeReconfWithSync}
 		if request.HoNoticeMs != nil && *request.HoNoticeMs >= 0 {
 			hint.NoticeMs = *request.HoNoticeMs
 		}
@@ -669,6 +676,7 @@ func (g *Gnb) processMnToSnHandover(ranUe *RanUe, pduSessionId int64, targetXnIp
 		DpEndAtCommand: mbb && (holdEm || ranUe.ForwardConn() != nil),
 		TransportHint:  hint.Hint && !ack.TargetN3iwf,
 		InterruptMs:    hint.InterruptMs,
+		ReconfWithSync: hint.Radio.forCell(ack.TargetCpIp, ack.TargetCpPort),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal ue handover target: %v", err)

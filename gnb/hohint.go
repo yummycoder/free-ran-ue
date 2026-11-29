@@ -38,6 +38,9 @@ type hoHintOpts struct {
 	// InterruptMs: emulated radio interruption at execution (RACH to the
 	// target); the UE waits this long before it attaches to the target.
 	InterruptMs int
+	// Radio: emulated target-cell access (radioaccess.go); replaces
+	// InterruptMs when set.
+	Radio *ueReconfWithSync
 }
 
 // ueCondReconfig is the CHO notice, field names after TS 38.331.
