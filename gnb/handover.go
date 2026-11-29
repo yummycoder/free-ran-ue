@@ -913,6 +913,10 @@ func (g *Gnb) completePendingHandover(imsi string, ranUe *RanUe) error {
 		// different RanUe in a different process.
 		g.XnLog.Infof("Path switched for UE %s; requesting DC release (step 8)", imsi)
 		relErr := g.sendDcReleaseIndication(ranUe)
+		// The MN DL now reaches the UE only through this gNB (or, if the release
+		// failed, partly still through old-MN's forwarding): either way the
+		// UE's transport may resume the MN path.
+		g.sendUeDpPathSwitched(ranUe)
 
 		if relErr != nil {
 			g.XnLog.Warnf("DC release at core failed for UE %s (%v); DC remains (old-MN leg still active)", imsi, relErr)
