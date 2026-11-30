@@ -1115,6 +1115,7 @@ func (u *Ue) isHandoverInProgress() bool {
 
 func (u *Ue) performHandover(payload []byte) {
 	execStart := time.Now() // start of the execution: the emulated radio access counts from here
+	var tAccess time.Time   // end of the emulated access (or of the fixed interruption)
 	var target struct {
 		CpIp           string `json:"cpIp"`
 		CpPort         int    `json:"cpPort"`
@@ -1218,6 +1219,7 @@ func (u *Ue) performHandover(payload []byte) {
 		// Emulated Uu access to the target (SSB sync, PRACH, RAR, Msg3): no
 		// link to the target until it completes; uplink stays dropped.
 		u.emulateRadioAccess(*target.ReconfWithSync, execStart)
+		tAccess = time.Now()
 	} else if target.InterruptMs > 0 {
 		// Emulated radio interruption (RACH to the target): no link to the
 		// target yet; uplink stays dropped (handover in progress).
@@ -1225,6 +1227,9 @@ func (u *Ue) performHandover(payload []byte) {
 		time.Sleep(time.Duration(target.InterruptMs) * time.Millisecond)
 	}
 
+	if tAccess.IsZero() {
+		tAccess = time.Now()
+	}
 	newDp, err := util.UdpDialWithOptionalLocalAddress(target.DpIp, target.DpPort, u.localDataPlaneIp)
 	if err != nil {
 		u.RanLog.Errorf("Error dial new ran data plane: %+v", err)
@@ -1281,6 +1286,7 @@ func (u *Ue) performHandover(payload []byte) {
 	if err := newCp.SetReadDeadline(time.Time{}); err != nil {
 		u.RanLog.Warnf("Error clear read deadline: %+v", err)
 	}
+	tReady := time.Now()
 	u.RanLog.Infoln("Target confirmed data plane ready; swapping connections")
 
 	u.rwLock.Lock()
@@ -1308,6 +1314,11 @@ func (u *Ue) performHandover(payload []byte) {
 		u.RanLog.Warnf("Error close old control plane: %+v", err)
 	}
 	u.RanLog.Infoln("Handover re-anchor complete: control and data planes moved to new master")
+	// Machine-readable timeline (unix ms) for the testbed analysis: command received, emulated access done,
+	// target ready (attach + data-plane wiring confirmed), re-anchor complete.
+	ms := func(t time.Time) float64 { return float64(t.UnixNano()) / 1e6 }
+	u.RanLog.Infof("Handover timeline unix_ms: command %.3f access_done %.3f target_ready %.3f complete %.3f",
+		ms(execStart), ms(tAccess), ms(tReady), ms(time.Now()))
 }
 
 func (u *Ue) GetRanDataPlaneConn() net.Conn {
